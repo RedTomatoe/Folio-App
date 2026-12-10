@@ -1,0 +1,22 @@
+services:
+  folio:
+    build: .
+    container_name: folio-pdf-organizer
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - FOLIO_DATA_DIR=/data
+      - FOLIO_INBOX_DIR=/data/inbox
+      - FOLIO_LIBRARY_DIR=/data/library
+      # Optional: enable AI metadata fallback when Crossref/local parsing is incomplete
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      # Shared folder for dropping incoming PDFs to be auto-ingested
+      - ./shared-inbox:/data/inbox
+      # Structured output directory where renamed & organized PDFs live
+      - ./organized-library:/data/library
+      # Persistent SQLite database index (users, metadata, tags, comments, templates)
+      - ./folio-data:/data
+    restart: unless-stopped

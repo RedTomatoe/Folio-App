@@ -1,0 +1,267 @@
+import chokidar, { type FSWatcher } from 'chokidar';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { INBOX_DIR, LIBRARY_DIR, resolveInside } from './config.ts';
+import { db, getSettings, logIngest } from './db.ts';
+import { getFirstAdminId } from './auth.ts';
+import { extractMetadataFromPdf } from './metadata.ts';
+import { placeFileInLibrary } from './organizer.ts';
+import type { PaperVisibility } from '../src/types/folio.ts';
+
+let watcher: FSWatcher | null = null;
+const processingPaths = new Set<string>();
+
+function computeSha256(filePath: string): string {
+  const buf = fs.readFileSync(filePath);
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export interface IngestResult {
+  status: 'ingested' | 'duplicate' | 'error';
+  paperId?: string;
+  title?: string;
+  filePath?: string;
+  message: string;
+}
+
+export async function ingestPdfFile(
+  sourceAbsPath: string,
+  originalFilename: string,
+  ownerId: string,
+  visibility: PaperVisibility = 'private',
+  removeSourceIfDuplicate = true
+): Promise<IngestResult> {
+  if (processingPaths.has(sourceAbsPath)) {
+    return { status: 'error', message: 'File is currently being processed' };
+  }
+  processingPaths.add(sourceAbsPath);
+
+  try {
+    if (!fs.existsSync(sourceAbsPath)) {
+      return { status: 'error', message: 'File not found on disk' };
+    }
+    const stat = fs.statSync(sourceAbsPath);
+    if (stat.size < 100) {
+      logIngest(originalFilename, 'error', 'File is empty or invalid PDF');
+      return { status: 'error', message: 'File is empty or invalid PDF' };
+    }
+
+    const fileHash = computeSha256(sourceAbsPath);
+    const existing = db
+      .prepare('SELECT id, title, file_path FROM papers WHERE file_hash = ?')
+      .get(fileHash) as { id: string; title: string; file_path: string } | undefined;
+
+    if (existing) {
+      if (removeSourceIfDuplicate && fs.existsSync(sourceAbsPath)) {
+        try {
+          fs.unlinkSync(sourceAbsPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
+      const msg = `Duplicate of "${existing.title}" (${existing.file_path})`;
+      logIngest(originalFilename, 'duplicate', msg, existing.id);
+      return {
+        status: 'duplicate',
+        paperId: existing.id,
+        title: existing.title,
+        filePath: existing.file_path,
+        message: msg,
+      };
+    }
+
+    const settings = getSettings();
+    const extracted = await extractMetadataFromPdf(sourceAbsPath, originalFilename, settings);
+    const structuredRelPath = placeFileInLibrary(sourceAbsPath, extracted, settings);
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO papers (
+        id, owner_id, visibility, file_hash, file_path, original_filename,
+        title, authors_json, year, venue, volume, issue, pages, doi, abstract,
+        full_text_excerpt, page_count, extraction_source, needs_review, added_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      ownerId,
+      visibility,
+      fileHash,
+      structuredRelPath,
+      originalFilename,
+      extracted.title,
+      JSON.stringify(extracted.authors),
+      extracted.year,
+      extracted.venue,
+      extracted.volume,
+      extracted.issue,
+      extracted.pages,
+      extracted.doi,
+      extracted.abstract,
+      extracted.fullTextExcerpt,
+      extracted.pageCount,
+      extracted.extractionSource,
+      extracted.needsReview ? 1 : 0,
+      now,
+      now
+    );
+
+    const msg = `Organized as ${structuredRelPath} via ${extracted.extractionSource}`;
+    logIngest(originalFilename, 'ingested', msg, id);
+
+    return {
+      status: 'ingested',
+      paperId: id,
+      title: extracted.title,
+      filePath: structuredRelPath,
+      message: msg,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to ingest PDF';
+    logIngest(originalFilename, 'error', msg);
+    return { status: 'error', message: msg };
+  } finally {
+    processingPaths.delete(sourceAbsPath);
+  }
+}
+
+export async function scanInboxNow(fallbackOwnerId?: string): Promise<IngestResult[]> {
+  const ownerId = fallbackOwnerId || getFirstAdminId();
+  if (!ownerId) {
+    return [];
+  }
+
+  const entries = fs.readdirSync(INBOX_DIR, { withFileTypes: true });
+  const pdfFiles = entries.filter(
+    (e) => e.isFile() && e.name.toLowerCase().endsWith('.pdf') && !e.name.startsWith('.')
+  );
+
+  const results: IngestResult[] = [];
+  for (const entry of pdfFiles) {
+    const abs = resolveInside(INBOX_DIR, entry.name);
+    const res = await ingestPdfFile(abs, entry.name, ownerId, 'private', true);
+    results.push(res);
+  }
+  return results;
+}
+
+export function startInboxWatcher(): void {
+  if (watcher) return;
+  watcher = chokidar.watch(INBOX_DIR, {
+    ignoreInitial: true,
+    depth: 1,
+    awaitWriteFinish: {
+      stabilityThreshold: 1200,
+      pollInterval: 250,
+    },
+  });
+
+  watcher.on('add', async (filePath) => {
+    const settings = getSettings();
+    if (!settings.autoWatchInbox) return;
+    if (!filePath.toLowerCase().endsWith('.pdf')) return;
+    const base = path.basename(filePath);
+    if (base.startsWith('.')) return;
+    const adminId = getFirstAdminId();
+    if (!adminId) return;
+    await ingestPdfFile(filePath, base, adminId, 'private', true);
+  });
+}
+
+export function stopInboxWatcher(): void {
+  if (watcher) {
+    void watcher.close();
+    watcher = null;
+  }
+}
+
+export function reorganizeLibraryOnDisk(): number {
+  const settings = getSettings();
+  const rows = db
+    .prepare('SELECT id, file_path, title, authors_json, year FROM papers')
+    .all() as Array<{
+    id: string;
+    file_path: string;
+    title: string;
+    authors_json: string;
+    year: number | null;
+  }>;
+
+  let movedCount = 0;
+  const updateStmt = db.prepare('UPDATE papers SET file_path = ?, updated_at = ? WHERE id = ?');
+
+  for (const row of rows) {
+    try {
+      const currentAbs = resolveInside(LIBRARY_DIR, row.file_path);
+      if (!fs.existsSync(currentAbs)) continue;
+      const authors = JSON.parse(row.authors_json || '[]');
+      const newRel = placeFileInLibrary(
+        currentAbs,
+        { authors, year: row.year, title: row.title },
+        settings,
+        row.file_path
+      );
+      if (newRel !== row.file_path) {
+        updateStmt.run(newRel, new Date().toISOString(), row.id);
+        movedCount++;
+      }
+    } catch {
+      // Skip files that cannot be moved
+    }
+  }
+  return movedCount;
+}
+
+export function writeSampleAcademicPdfToInbox(): string {
+  const filename = 'sample_vaswani_2017_attention.pdf';
+  const target = resolveInside(INBOX_DIR, filename);
+
+  const lines = [
+    'Attention Is All You Need',
+    'Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit',
+    'Google Brain & Google Research, 2017',
+    'Advances in Neural Information Processing Systems (NeurIPS), Vol. 30, pp. 5998-6008',
+    'DOI: 10.48550/arXiv.1706.03762',
+    '',
+    'Abstract',
+    'The dominant sequence transduction models are based on complex recurrent or',
+    'convolutional neural networks that include an encoder and a decoder. We propose',
+    'a new simple network architecture, the Transformer, based solely on attention',
+    'mechanisms, dispensing with recurrence and convolutions entirely.',
+  ];
+
+  const escapePdfText = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const textOps = lines
+    .map((line, i) => `BT /F1 ${i === 0 ? 16 : 11} Tf 56 ${740 - i * 22} Td (${escapePdfText(line)}) Tj ET`)
+    .join('\n');
+
+  const objects: string[] = [];
+  objects.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+  objects.push('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
+  objects.push(
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n'
+  );
+  objects.push(`4 0 obj\n<< /Length ${Buffer.byteLength(textOps, 'utf8')} >>\nstream\n${textOps}\nendstream\nendobj\n`);
+  objects.push('5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n');
+  objects.push(
+    '6 0 obj\n<< /Title (Attention Is All You Need) /Author (Ashish Vaswani; Noam Shazeer; Niki Parmar; Jakob Uszkoreit) /CreationDate (D:20170612000000Z) >>\nendobj\n'
+  );
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(pdf, 'utf8'));
+    pdf += obj;
+  }
+  const xrefOffset = Buffer.byteLength(pdf, 'utf8');
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info 6 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+
+  fs.writeFileSync(target, pdf, 'utf8');
+  return target;
+}

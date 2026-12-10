@@ -1,0 +1,6 @@
+{
+  "name": "Folio — Academic PDF Organizer",
+  "description": "Docker-ready academic PDF organizer with shared-folder ingestion, Crossref DOI & optional AI metadata extraction, structured file organization, collaborative notes, and citation templates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

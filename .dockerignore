@@ -1,0 +1,8 @@
+node_modules
+dist
+data
+shared-inbox
+organized-library
+folio-data
+.git
+.env
