@@ -39,6 +39,13 @@ import {
 import { extractMetadataFromPdf } from './metadata.ts';
 import { createOrBatchNotification, getNotificationsForUser } from './notifications.ts';
 import { placeFileInLibrary } from './organizer.ts';
+import {
+  getUserScholarSettings,
+  importPdfFromUrl,
+  PdfImportBlockedError,
+  saveUserScholarSettings,
+  searchScholarlyPapers,
+} from './scholar.ts';
 import type {
   Author,
   AuthorCitationStyle,
@@ -59,6 +66,7 @@ import type {
   UserDriveSettings,
   UserPublic,
   UserRole,
+  UserScholarSettings,
 } from '../src/types/folio.ts';
 
 const uploadStorage = multer.diskStorage({
@@ -310,6 +318,10 @@ function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
       }
     : null;
 
+  const favRow = db
+    .prepare('SELECT pinned_at FROM paper_favourites WHERE paper_id = ? AND user_id = ?')
+    .get(row.id, user.id) as { pinned_at: string } | undefined;
+
   let authors: Author[] = [];
   try {
     authors = JSON.parse(row.authors_json || '[]') as Author[];
@@ -360,6 +372,8 @@ function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
     mentionSharedWithMe: access.mentionShared,
     canEdit: access.canEdit,
     ratingSummary: getPaperRatingSummary(row.id, user.id),
+    isPinned: Boolean(favRow),
+    pinnedAt: favRow?.pinned_at ?? null,
     myDriveLink,
     addedAt: row.added_at,
     updatedAt: row.updated_at,
@@ -1337,7 +1351,15 @@ export function createApiRouter(): Router {
       params.push(user.id, user.id, user.id);
     }
 
-    if (scope === 'mine') {
+    if (scope === 'favourites') {
+      whereClauses.push(
+        `EXISTS (
+          SELECT 1 FROM paper_favourites pf_f
+          WHERE pf_f.paper_id = p.id AND pf_f.user_id = ?
+        )`
+      );
+      params.push(user.id);
+    } else if (scope === 'mine') {
       whereClauses.push('p.owner_id = ?');
       params.push(user.id);
     } else if (scope === 'shared') {
@@ -1409,25 +1431,29 @@ export function createApiRouter(): Router {
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-    let orderSql = 'ORDER BY p.added_at DESC';
-    if (sort === 'year') orderSql = 'ORDER BY COALESCE(p.year, 0) DESC, p.title ASC';
-    if (sort === 'title') orderSql = 'ORDER BY p.title COLLATE NOCASE ASC';
-    if (sort === 'author') orderSql = 'ORDER BY p.authors_json COLLATE NOCASE ASC';
+    let orderSecondary = 'p.added_at DESC';
+    if (sort === 'year') orderSecondary = 'COALESCE(p.year, 0) DESC, p.title ASC';
+    if (sort === 'title') orderSecondary = 'p.title COLLATE NOCASE ASC';
+    if (sort === 'author') orderSecondary = 'p.authors_json COLLATE NOCASE ASC';
 
     const rows = db
       .prepare(
-        `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+        `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name,
+                CASE WHEN pf.paper_id IS NOT NULL THEN 1 ELSE 0 END AS is_pinned_sort,
+                pf.pinned_at AS pinned_at_sort
          FROM papers p
          JOIN users u ON u.id = p.owner_id
+         LEFT JOIN paper_favourites pf ON pf.paper_id = p.id AND pf.user_id = ?
          ${whereSql}
-         ${orderSql}`
+         ORDER BY is_pinned_sort DESC, pf.pinned_at DESC, ${orderSecondary}`
       )
-      .all(...params) as RawPaperRow[];
+      .all(user.id, ...params) as RawPaperRow[];
 
     const hydrated = rows.map((r) => hydratePaper(r, user));
     if (sort === 'rating') {
       hydrated.sort(
         (a, b) =>
+          (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0) ||
           (b.ratingSummary.avgOverall ?? -1) - (a.ratingSummary.avgOverall ?? -1) ||
           b.ratingSummary.count - a.ratingSummary.count ||
           a.title.localeCompare(b.title)
@@ -1487,14 +1513,24 @@ export function createApiRouter(): Router {
       ).map((r) => r.paper_id)
     );
 
+    const favSet = new Set(
+      (
+        db
+          .prepare('SELECT paper_id FROM paper_favourites WHERE user_id = ?')
+          .all(user.id) as Array<{ paper_id: string }>
+      ).map((r) => r.paper_id)
+    );
+
     const yearCounts = new Map<number, number>();
     const folderCounts = new Map<string, number>();
+    let favouritesCount = 0;
     let mineCount = 0;
     let sharedCount = 0;
     let mentionsCount = 0;
     let reviewCount = 0;
 
     for (const p of accessible) {
+      if (favSet.has(p.id)) favouritesCount++;
       if (p.owner_id === user.id) mineCount++;
       if (p.owner_id !== user.id && (p.visibility === 'shared_all' || shareSet.has(p.id))) {
         sharedCount++;
@@ -1533,6 +1569,7 @@ export function createApiRouter(): Router {
     res.json({
       counts: {
         all: accessible.length,
+        favourites: favouritesCount,
         mine: mineCount,
         shared: sharedCount,
         mentions: mentionsCount,
@@ -1638,6 +1675,39 @@ export function createApiRouter(): Router {
       ratingSummary: getPaperRatingSummary(paperId, user.id),
       ratings: getPaperRatingsList(paperId),
     });
+  });
+
+  // ---------------- PIN FAVOURITES ----------------
+  router.put('/papers/:id/favourite', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const paperId = String(req.params.id);
+    const access = getPaperAccess(user, paperId);
+    if (!access.canRead) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO paper_favourites (paper_id, user_id, pinned_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(paper_id, user_id) DO UPDATE SET pinned_at = excluded.pinned_at`
+    ).run(paperId, user.id, now);
+    res.json({ isPinned: true, pinnedAt: now });
+  });
+
+  router.delete('/papers/:id/favourite', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const paperId = String(req.params.id);
+    const access = getPaperAccess(user, paperId);
+    if (!access.canRead) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    db.prepare('DELETE FROM paper_favourites WHERE paper_id = ? AND user_id = ?').run(
+      paperId,
+      user.id
+    );
+    res.json({ isPinned: false, pinnedAt: null });
   });
 
   router.get('/papers/:id/pdf', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2757,6 +2827,89 @@ export function createApiRouter(): Router {
       req.user!.id
     );
     res.json(getNotificationsForUser(req.user!.id));
+  });
+
+  // ---------------- GOOGLE SCHOLAR & INSTITUTIONAL ACCESS ----------------
+  router.get('/scholar/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json(getUserScholarSettings(req.user!.id));
+  });
+
+  router.patch('/scholar/settings', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body as Partial<UserScholarSettings>;
+      const updated = saveUserScholarSettings(req.user!.id, body);
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid institutional settings',
+      });
+    }
+  });
+
+  router.get('/scholar/search', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!q) {
+      res.status(400).json({ error: 'Enter a search query' });
+      return;
+    }
+    const yearRaw = typeof req.query.yearFrom === 'string' ? Number(req.query.yearFrom) : null;
+    const yearFrom = yearRaw && !Number.isNaN(yearRaw) ? yearRaw : null;
+    const oaOnly = req.query.oaOnly === 'true' || req.query.oaOnly === '1';
+
+    try {
+      const results = await searchScholarlyPapers(q, { yearFrom, oaOnly, limit: 15 });
+      res.json({ results });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Scholarly search failed',
+      });
+    }
+  });
+
+  router.post('/scholar/import-url', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { url, visibility, titleHint, doi, alternateUrls } = req.body as {
+      url?: string;
+      visibility?: PaperVisibility;
+      titleHint?: string;
+      doi?: string;
+      alternateUrls?: string[];
+    };
+
+    if (!url || typeof url !== 'string' || !url.trim()) {
+      res.status(400).json({ error: 'A PDF URL or DOI is required' });
+      return;
+    }
+
+    const cleanVisibility: PaperVisibility =
+      visibility === 'shared_all' ? 'shared_all' : 'private';
+
+    try {
+      const result = await importPdfFromUrl(url.trim(), req.user!.id, cleanVisibility, {
+        titleHint: typeof titleHint === 'string' ? titleHint : undefined,
+        doi: typeof doi === 'string' ? doi : undefined,
+        alternateUrls: Array.isArray(alternateUrls)
+          ? alternateUrls.filter((u): u is string => typeof u === 'string')
+          : undefined,
+      });
+      if (result.status === 'error') {
+        res.status(400).json({ error: result.message });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      if (err instanceof PdfImportBlockedError) {
+        res.status(422).json({
+          error: err.message,
+          blockedByRemote: true,
+          openInBrowserUrl: err.openInBrowserUrl,
+          statusCode: err.statusCode,
+        });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to import PDF from URL',
+      });
+    }
   });
 
   return router;

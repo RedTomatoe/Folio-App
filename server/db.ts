@@ -40,8 +40,9 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS password_reset_requests (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    email_snapshot TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'resolved')),
+    identifier TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'pending', 'resolved', 'dismissed')),
+    resolved_at TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -102,8 +103,24 @@ db.exec(`
     quality INTEGER NOT NULL CHECK(quality BETWEEN 1 AND 5),
     interest INTEGER NOT NULL CHECK(interest BETWEEN 1 AND 5),
     applicability INTEGER NOT NULL CHECK(applicability BETWEEN 1 AND 5),
+    created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (paper_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS paper_favourites (
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    pinned_at TEXT NOT NULL,
+    PRIMARY KEY (paper_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS user_scholar_settings (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    institution_name TEXT NOT NULL DEFAULT '',
+    proxy_prefix TEXT NOT NULL DEFAULT '',
+    openurl_resolver TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS user_drive_settings (
@@ -214,6 +231,49 @@ ensureColumn('users', 'recovery_code_hash', 'TEXT');
 ensureColumn('comments', 'quote_text', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('comments', 'quote_page', 'INTEGER');
 ensureColumn('comments', 'quote_rects_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('paper_ratings', 'created_at', "TEXT NOT NULL DEFAULT ''");
+
+// Safely upgrade legacy password_reset_requests table if it lacks identifier/resolved_at or uses narrow status CHECK
+(() => {
+  const cols = db.prepare('PRAGMA table_info(password_reset_requests)').all() as Array<{ name: string }>;
+  const hasIdentifier = cols.some((c) => c.name === 'identifier');
+  const hasResolvedAt = cols.some((c) => c.name === 'resolved_at');
+  const tableSqlRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'password_reset_requests'")
+    .get() as { sql?: string } | undefined;
+  const needsCheckUpgrade = Boolean(tableSqlRow?.sql && !tableSqlRow.sql.includes("'open'"));
+
+  if (!hasIdentifier || !hasResolvedAt || needsCheckUpgrade) {
+    const hasEmailSnapshot = cols.some((c) => c.name === 'email_snapshot');
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE password_reset_requests_new (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          identifier TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'pending', 'resolved', 'dismissed')),
+          resolved_at TEXT,
+          created_at TEXT NOT NULL
+        );
+      `);
+      const idCol = hasIdentifier
+        ? 'identifier'
+        : hasEmailSnapshot
+          ? 'email_snapshot'
+          : "''";
+      const resCol = hasResolvedAt ? 'resolved_at' : 'NULL';
+      db.exec(`
+        INSERT INTO password_reset_requests_new (id, user_id, identifier, status, resolved_at, created_at)
+        SELECT id, user_id, ${idCol},
+               CASE WHEN status = 'pending' THEN 'open' ELSE status END,
+               ${resCol}, created_at
+        FROM password_reset_requests;
+      `);
+      db.exec('DROP TABLE password_reset_requests;');
+      db.exec('ALTER TABLE password_reset_requests_new RENAME TO password_reset_requests;');
+    })();
+  }
+})();
 
 const defaultSettings: Record<string, string> = {
   folderStructure: 'year_author_title',

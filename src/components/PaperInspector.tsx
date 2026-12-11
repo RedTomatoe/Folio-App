@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Lock,
   MapPin,
+  Pin,
   Plus,
   RefreshCw,
   Save,
@@ -61,6 +62,7 @@ interface PaperInspectorProps {
   onPaperDeleted: (paperId: string) => void;
   onCommentsChanged: (comments: PaperComment[]) => void;
   onRatingsUpdated: (summary: PaperRatingSummary, ratings: PaperRatingEntry[]) => void;
+  onTogglePin?: (paper: PaperRecord) => void;
   onOpenSettings?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -84,6 +86,7 @@ export function PaperInspector({
   onPaperDeleted,
   onCommentsChanged,
   onRatingsUpdated,
+  onTogglePin,
   onOpenSettings,
   onNotify,
 }: PaperInspectorProps) {
@@ -546,6 +549,21 @@ export function PaperInspector({
           <h2 className="font-display text-base font-semibold text-slate-900 leading-snug">
             {paper.title}
           </h2>
+          {onTogglePin && (
+            <button
+              type="button"
+              onClick={() => onTogglePin(paper)}
+              title={paper.isPinned ? 'Unpin from Favourites' : 'Pin to Favourites'}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors shrink-0 cursor-pointer ${
+                paper.isPinned
+                  ? 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
+                  : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <Pin className={`w-3.5 h-3.5 ${paper.isPinned ? 'fill-blue-900 text-blue-900' : ''}`} />
+              {paper.isPinned ? 'Pinned' : 'Pin'}
+            </button>
+          )}
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
           <span>Owner: @{paper.ownerUsername}</span>

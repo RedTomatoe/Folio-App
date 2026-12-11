@@ -17,10 +17,12 @@ import type {
   PaperVisibility,
   PasswordResetRequestItem,
   PdfHighlight,
+  ScholarSearchResult,
   SharePermission,
   UserDriveSettings,
   UserPublic,
   UserRole,
+  UserScholarSettings,
 } from '../types/folio.ts';
 import {
   clearGoogleDriveAccessToken,
@@ -35,6 +37,27 @@ export function setAuthToken(token: string | null): void {
 
 export function getAuthToken(): string | null {
   return memoryAuthToken;
+}
+
+export class ApiRequestError extends Error {
+  public readonly blockedByRemote?: boolean;
+  public readonly openInBrowserUrl?: string;
+  public readonly statusCode?: number | null;
+
+  constructor(
+    message: string,
+    extra?: {
+      blockedByRemote?: boolean;
+      openInBrowserUrl?: string;
+      statusCode?: number | null;
+    }
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.blockedByRemote = extra?.blockedByRemote;
+    this.openInBrowserUrl = extra?.openInBrowserUrl;
+    this.statusCode = extra?.statusCode;
+  }
 }
 
 async function apiRequest<T>(
@@ -64,16 +87,27 @@ async function apiRequest<T>(
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let blockedByRemote = false;
+    let openInBrowserUrl: string | undefined;
+    let statusCode: number | null | undefined;
     try {
-      const payload = (await res.json()) as { error?: string };
+      const payload = (await res.json()) as {
+        error?: string;
+        blockedByRemote?: boolean;
+        openInBrowserUrl?: string;
+        statusCode?: number | null;
+      };
       if (payload.error) message = payload.error;
+      blockedByRemote = Boolean(payload.blockedByRemote);
+      openInBrowserUrl = payload.openInBrowserUrl;
+      statusCode = payload.statusCode;
     } catch {
       // Ignore parse error
     }
     if (options.includeGoogleDrive && (res.status === 401 || /invalid credentials|expired/i.test(message))) {
       clearGoogleDriveAccessToken();
     }
-    throw new Error(message);
+    throw new ApiRequestError(message, { blockedByRemote, openInBrowserUrl, statusCode });
   }
 
   return (await res.json()) as T;
@@ -203,7 +237,14 @@ export const api = {
   },
   getFacets: () =>
     apiRequest<{
-      counts: { all: number; mine: number; shared: number; mentions: number; review: number };
+      counts: {
+        all: number;
+        favourites: number;
+        mine: number;
+        shared: number;
+        mentions: number;
+        review: number;
+      };
       years: Array<{ year: number; count: number }>;
       tags: Array<{ name: string; count: number }>;
       folders: Array<{ name: string; count: number }>;
@@ -232,6 +273,16 @@ export const api = {
       {
         method: 'DELETE',
       }
+    ),
+  pinPaper: (id: string) =>
+    apiRequest<{ isPinned: boolean; pinnedAt: string }>(
+      `/papers/${encodeURIComponent(id)}/favourite`,
+      { method: 'PUT' }
+    ),
+  unpinPaper: (id: string) =>
+    apiRequest<{ isPinned: boolean; pinnedAt: null }>(
+      `/papers/${encodeURIComponent(id)}/favourite`,
+      { method: 'DELETE' }
     ),
   updatePaper: (
     id: string,
@@ -495,4 +546,35 @@ export const api = {
       },
       { includeGoogleDrive: true }
     ),
+
+  getScholarSettings: () => apiRequest<UserScholarSettings>('/scholar/settings'),
+  updateScholarSettings: (data: Partial<UserScholarSettings>) =>
+    apiRequest<UserScholarSettings>('/scholar/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  searchScholar: (params: { q: string; yearFrom?: number | null; oaOnly?: boolean }) => {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.yearFrom) qs.set('yearFrom', String(params.yearFrom));
+    if (params.oaOnly) qs.set('oaOnly', 'true');
+    return apiRequest<{ results: ScholarSearchResult[] }>(`/scholar/search?${qs.toString()}`);
+  },
+  importScholarPdfUrl: (data: {
+    url: string;
+    visibility?: PaperVisibility;
+    titleHint?: string;
+    doi?: string;
+    alternateUrls?: string[];
+  }) =>
+    apiRequest<{
+      status: 'ingested' | 'duplicate' | 'error';
+      paperId?: string;
+      title?: string;
+      filePath?: string;
+      message: string;
+    }>('/scholar/import-url', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 };

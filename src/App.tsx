@@ -17,6 +17,7 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Pin,
   Search,
   Share2,
   Star,
@@ -24,6 +25,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { CitationStudioView } from './components/CitationStudioView.tsx';
+import { GoogleScholarView } from './components/GoogleScholarView.tsx';
 import { NotificationsBox } from './components/NotificationsBox.tsx';
 import { PaperInspector } from './components/PaperInspector.tsx';
 import { PdfReaderPane, type PendingTextSelection } from './components/PdfReaderPane.tsx';
@@ -47,8 +49,8 @@ import type {
   UserPublic,
 } from './types/folio.ts';
 
-type NavView = 'library' | 'citations' | 'users' | 'settings';
-type LibraryScope = 'all' | 'mine' | 'shared' | 'mentions' | 'review';
+type NavView = 'library' | 'scholar' | 'citations' | 'users' | 'settings';
+type LibraryScope = 'all' | 'favourites' | 'mine' | 'shared' | 'mentions' | 'review';
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -67,12 +69,19 @@ export default function App() {
   const [papers, setPapers] = useState<PaperRecord[]>([]);
   const [loadingPapers, setLoadingPapers] = useState(false);
   const [facets, setFacets] = useState<{
-    counts: { all: number; mine: number; shared: number; mentions: number; review: number };
+    counts: {
+      all: number;
+      favourites: number;
+      mine: number;
+      shared: number;
+      mentions: number;
+      review: number;
+    };
     years: Array<{ year: number; count: number }>;
     tags: Array<{ name: string; count: number }>;
     folders: Array<{ name: string; count: number }>;
   }>({
-    counts: { all: 0, mine: 0, shared: 0, mentions: 0, review: 0 },
+    counts: { all: 0, favourites: 0, mine: 0, shared: 0, mentions: 0, review: 0 },
     years: [],
     tags: [],
     folders: [],
@@ -229,6 +238,42 @@ export default function App() {
       setSelectedRatings(detail.ratings || []);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not open paper');
+    }
+  }
+
+  async function handleOpenPaperById(paperId: string) {
+    setNavView('library');
+    setSelectedHighlights([]);
+    setSelectedRatings([]);
+    setPendingQuote(null);
+    setPdfFocusLocation(null);
+    setReaderExpanded(false);
+    setRequestedTab({ tab: 'metadata', nonce: Date.now() });
+    try {
+      const detail = await api.getPaper(paperId);
+      setSelectedPaper(detail.paper);
+      setSelectedComments(detail.comments);
+      setSelectedHighlights(detail.highlights || []);
+      setSelectedRatings(detail.ratings || []);
+      void loadPapers();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not open imported paper');
+    }
+  }
+
+  async function handleTogglePin(paper: PaperRecord) {
+    const nextPinned = !paper.isPinned;
+    try {
+      const res = nextPinned ? await api.pinPaper(paper.id) : await api.unpinPaper(paper.id);
+      setSelectedPaper((prev) =>
+        prev && prev.id === paper.id
+          ? { ...prev, isPinned: res.isPinned, pinnedAt: res.pinnedAt }
+          : prev
+      );
+      await loadPapers();
+      notify(res.isPinned ? 'Pinned to Favourites' : 'Removed from Favourites');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not update favourite');
     }
   }
 
@@ -427,6 +472,17 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setNavView('scholar')}
+            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              navView === 'scholar'
+                ? 'border-blue-900 text-slate-900'
+                : 'border-transparent hover:text-slate-900'
+            }`}
+          >
+            Google Scholar
+          </button>
+          <button
+            type="button"
             onClick={() => setNavView('citations')}
             className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
               navView === 'citations'
@@ -620,6 +676,7 @@ export default function App() {
                     {(
                       [
                         { id: 'all', label: 'All Accessible', count: facets.counts.all },
+                        { id: 'favourites', label: 'Favourites', count: facets.counts.favourites },
                         { id: 'mine', label: 'My Library', count: facets.counts.mine },
                         { id: 'shared', label: 'Shared With Me', count: facets.counts.shared },
                         { id: 'mentions', label: '@Mentions', count: facets.counts.mentions },
@@ -639,7 +696,12 @@ export default function App() {
                             : 'text-slate-700 hover:bg-slate-100'
                         }`}
                       >
-                        <span className="truncate">{item.label}</span>
+                        <span className="inline-flex items-center gap-1.5 truncate">
+                          {item.id === 'favourites' && (
+                            <Pin className="w-3.5 h-3.5 text-blue-900 shrink-0" />
+                          )}
+                          <span className="truncate">{item.label}</span>
+                        </span>
                         <span className="font-mono tabular-nums text-slate-400">
                           {item.count}
                         </span>
@@ -888,10 +950,18 @@ export default function App() {
                         <div
                           key={paper.id}
                           onClick={() => void openPaper(paper)}
-                          className="px-6 py-3.5 hover:bg-slate-50 cursor-pointer transition-colors flex items-start justify-between gap-6"
+                          className={`px-6 py-3.5 hover:bg-slate-50 cursor-pointer transition-colors flex items-start justify-between gap-6 ${
+                            paper.isPinned ? 'bg-blue-50/25' : ''
+                          }`}
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
+                              {paper.isPinned && (
+                                <Pin
+                                  className="w-3.5 h-3.5 fill-blue-900 text-blue-900 shrink-0"
+                                  aria-label="Pinned favourite"
+                                />
+                              )}
                               <h3 className="text-sm font-semibold text-slate-900 truncate">
                                 {paper.title}
                               </h3>
@@ -973,6 +1043,29 @@ export default function App() {
                               <MessageSquare className="w-3.5 h-3.5 text-slate-400" />
                               {paper.commentCount}
                             </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleTogglePin(paper);
+                              }}
+                              title={
+                                paper.isPinned
+                                  ? 'Unpin from Favourites'
+                                  : 'Pin to top & Favourites'
+                              }
+                              className={`p-1 rounded transition-colors cursor-pointer ${
+                                paper.isPinned
+                                  ? 'text-blue-900 bg-blue-50 hover:bg-blue-100'
+                                  : 'text-slate-400 hover:text-blue-900 hover:bg-slate-100'
+                              }`}
+                            >
+                              <Pin
+                                className={`w-3.5 h-3.5 ${
+                                  paper.isPinned ? 'fill-blue-900 text-blue-900' : ''
+                                }`}
+                              />
+                            </button>
                           </div>
                         </div>
                       ))}
@@ -1071,6 +1164,7 @@ export default function App() {
                           )
                         );
                       }}
+                      onTogglePin={(p) => void handleTogglePin(p)}
                       onOpenSettings={() => setNavView('settings')}
                       onNotify={notify}
                     />
@@ -1079,6 +1173,16 @@ export default function App() {
               </div>
             )}
           </main>
+        </div>
+      )}
+
+      {navView === 'scholar' && (
+        <div className="flex-1 overflow-y-auto bg-white">
+          <GoogleScholarView
+            onPaperImported={() => void loadPapers()}
+            onOpenPaperById={(paperId) => void handleOpenPaperById(paperId)}
+            onNotify={notify}
+          />
         </div>
       )}
 

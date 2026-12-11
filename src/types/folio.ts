@@ -131,9 +131,35 @@ export interface PaperRecord {
   mentionSharedWithMe: boolean;
   canEdit: boolean;
   ratingSummary: PaperRatingSummary;
+  isPinned: boolean;
+  pinnedAt?: string | null;
   myDriveLink?: PaperDriveLink | null;
   addedAt: string;
   updatedAt: string;
+}
+
+export interface UserScholarSettings {
+  institutionName: string;
+  proxyPrefix: string;
+  openurlResolver: string;
+  updatedAt: string | null;
+}
+
+export interface ScholarSearchResult {
+  id: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  venue: string;
+  doi: string;
+  abstract: string;
+  citedByCount: number | null;
+  landingUrl: string;
+  pdfUrl: string | null;
+  alternatePdfUrls?: string[];
+  isOpenAccess: boolean;
+  source: 'openalex' | 'crossref';
+  googleScholarUrl: string;
 }
 
 export interface UserDriveSettings {
