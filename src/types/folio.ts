@@ -131,35 +131,11 @@ export interface PaperRecord {
   mentionSharedWithMe: boolean;
   canEdit: boolean;
   ratingSummary: PaperRatingSummary;
+  myDriveLink?: PaperDriveLink | null;
   isPinned: boolean;
   pinnedAt?: string | null;
-  myDriveLink?: PaperDriveLink | null;
   addedAt: string;
   updatedAt: string;
-}
-
-export interface UserScholarSettings {
-  institutionName: string;
-  proxyPrefix: string;
-  openurlResolver: string;
-  updatedAt: string | null;
-}
-
-export interface ScholarSearchResult {
-  id: string;
-  title: string;
-  authors: string[];
-  year: number | null;
-  venue: string;
-  doi: string;
-  abstract: string;
-  citedByCount: number | null;
-  landingUrl: string;
-  pdfUrl: string | null;
-  alternatePdfUrls?: string[];
-  isOpenAccess: boolean;
-  source: 'openalex' | 'crossref';
-  googleScholarUrl: string;
 }
 
 export interface UserDriveSettings {
@@ -270,3 +246,60 @@ export interface NotificationItem {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface CitationSource {
+  title: string;
+  authors: Author[];
+  year: number | null;
+  venue: string;
+  volume: string;
+  issue: string;
+  pages: string;
+  doi: string;
+}
+
+export interface ScholarSearchResult {
+  id: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  venue: string;
+  volume: string;
+  issue: string;
+  pages: string;
+  doi: string;
+  abstract: string;
+  citedByCount: number;
+  landingUrl: string;
+  pdfUrl: string;
+  alternatePdfUrls: string[];
+  isOpenAccess: boolean;
+  source: 'openalex' | 'crossref';
+  googleScholarUrl: string;
+}
+
+export interface CitationCollectionItem {
+  id: string;
+  collectionId: string;
+  paperId: string | null;
+  title: string;
+  authors: Author[];
+  year: number | null;
+  venue: string;
+  volume: string;
+  issue: string;
+  pages: string;
+  doi: string;
+  landingUrl: string;
+  createdAt: string;
+}
+
+export interface CitationCollection {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  items: CitationCollectionItem[];
+}
+

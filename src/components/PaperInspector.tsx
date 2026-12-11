@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AtSign,
+  BookmarkPlus,
   Check,
   CloudUpload,
   Copy,
   Download,
   ExternalLink,
+  FolderPlus,
   Lock,
   MapPin,
   Pin,
@@ -26,9 +28,11 @@ import {
   signInWithGoogleDrive,
   useGoogleDriveAuth,
 } from '../lib/googleDriveAuth.tsx';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
 import type { PendingTextSelection } from './PdfReaderPane.tsx';
 import type {
   Author,
+  CitationCollection,
   CitationTemplate,
   LibrarySettings,
   PaperComment,
@@ -51,6 +55,7 @@ interface PaperInspectorProps {
   userDirectory: UserPublic[];
   availableTags: string[];
   templates: CitationTemplate[];
+  citationCollections: CitationCollection[];
   settings: LibrarySettings | null;
   requestedTab?: { tab: InspectorTab; nonce: number } | null;
   pendingQuote?: PendingTextSelection | null;
@@ -58,11 +63,12 @@ interface PaperInspectorProps {
   onHighlightAdded?: (highlight: PdfHighlight) => void;
   onCommentDeletedCleanup?: (commentId: string) => void;
   onJumpToPdfQuote?: (pageNumber: number, commentId?: string) => void;
+  onTogglePin?: (paper: PaperRecord) => void;
   onPaperUpdated: (updated: PaperRecord) => void;
   onPaperDeleted: (paperId: string) => void;
   onCommentsChanged: (comments: PaperComment[]) => void;
   onRatingsUpdated: (summary: PaperRatingSummary, ratings: PaperRatingEntry[]) => void;
-  onTogglePin?: (paper: PaperRecord) => void;
+  onCollectionsChanged: () => void;
   onOpenSettings?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -75,6 +81,7 @@ export function PaperInspector({
   userDirectory,
   availableTags,
   templates,
+  citationCollections,
   settings,
   requestedTab,
   pendingQuote,
@@ -82,11 +89,12 @@ export function PaperInspector({
   onHighlightAdded,
   onCommentDeletedCleanup,
   onJumpToPdfQuote,
+  onTogglePin,
   onPaperUpdated,
   onPaperDeleted,
   onCommentsChanged,
   onRatingsUpdated,
-  onTogglePin,
+  onCollectionsChanged,
   onOpenSettings,
   onNotify,
 }: PaperInspectorProps) {
@@ -155,6 +163,29 @@ export function PaperInspector({
   );
   const [etAlOverride, setEtAlOverride] = useState<number>(3);
   const [copiedCite, setCopiedCite] = useState(false);
+
+  // Delete confirmation & Citation collection modal state
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingPaper, setDeletingPaper] = useState(false);
+  const [collectionModalOpen, setCollectionModalOpen] = useState(false);
+  const [targetCollectionId, setTargetCollectionId] = useState<string>(
+    citationCollections[0]?.id || ''
+  );
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [addingToCollection, setAddingToCollection] = useState(false);
+
+  useEffect(() => {
+    if (!collectionModalOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !addingToCollection) {
+        e.preventDefault();
+        e.stopPropagation();
+        setCollectionModalOpen(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [collectionModalOpen, addingToCollection]);
 
   useEffect(() => {
     if (pendingQuote) {
@@ -264,12 +295,16 @@ export function PaperInspector({
 
   async function handleDeletePaper() {
     if (!isOwnerOrAdmin) return;
+    setDeletingPaper(true);
     try {
       await api.deletePaper(paper.id);
+      setConfirmDeleteOpen(false);
       onPaperDeleted(paper.id);
       onNotify('Paper removed from library and disk');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeletingPaper(false);
     }
   }
 
@@ -440,6 +475,46 @@ export function PaperInspector({
     URL.revokeObjectURL(url);
   }
 
+  async function handleAddPaperToCollection(e: React.FormEvent) {
+    e.preventDefault();
+    setAddingToCollection(true);
+    try {
+      let colId = targetCollectionId;
+      let colName = citationCollections.find((c) => c.id === colId)?.name || '';
+      if (newCollectionName.trim()) {
+        const created = await api.createCitationCollection({
+          name: newCollectionName.trim(),
+        });
+        colId = created.id;
+        colName = created.name;
+      }
+      if (!colId) {
+        onNotify('Select or create a citation collection first');
+        return;
+      }
+      await api.addCitationCollectionItem(colId, {
+        paperId: paper.id,
+        title: paper.title,
+        authors: paper.authors,
+        year: paper.year,
+        venue: paper.venue,
+        volume: paper.volume,
+        issue: paper.issue,
+        pages: paper.pages,
+        doi: paper.doi,
+        landingUrl: paper.doi ? `https://doi.org/${paper.doi}` : '',
+      });
+      onCollectionsChanged();
+      setCollectionModalOpen(false);
+      setNewCollectionName('');
+      onNotify(`Added paper citation to "${colName}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not add paper to collection');
+    } finally {
+      setAddingToCollection(false);
+    }
+  }
+
   async function handleSaveRating() {
     if (qualityDraft < 1 || interestDraft < 1 || applicabilityDraft < 1) {
       onNotify('Select 1 to 5 stars for Quality, Interest, and Applicability');
@@ -553,14 +628,14 @@ export function PaperInspector({
             <button
               type="button"
               onClick={() => onTogglePin(paper)}
-              title={paper.isPinned ? 'Unpin from Favourites' : 'Pin to Favourites'}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors shrink-0 cursor-pointer ${
+              title={paper.isPinned ? 'Unpin from favourites' : 'Pin to favourites'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 paper.isPinned
                   ? 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
-                  : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900 hover:bg-slate-50'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
               }`}
             >
-              <Pin className={`w-3.5 h-3.5 ${paper.isPinned ? 'fill-blue-900 text-blue-900' : ''}`} />
+              <Pin className={`w-3.5 h-3.5 ${paper.isPinned ? 'fill-blue-900' : ''}`} />
               {paper.isPinned ? 'Pinned' : 'Pin'}
             </button>
           )}
@@ -893,7 +968,7 @@ export function PaperInspector({
                 {isOwnerOrAdmin ? (
                   <button
                     type="button"
-                    onClick={handleDeletePaper}
+                    onClick={() => setConfirmDeleteOpen(true)}
                     className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -1714,10 +1789,128 @@ export function PaperInspector({
                 <Download className="w-3.5 h-3.5" />
                 Export .ris
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTargetCollectionId(citationCollections[0]?.id || '');
+                  setNewCollectionName('');
+                  setCollectionModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors cursor-pointer"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+                Add to Collection
+              </button>
             </div>
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title="Delete Paper PDF"
+        description={`Delete "${paper.title}"? This removes the PDF file from disk along with its highlights, ratings, and comments.`}
+        confirmLabel="Delete PDF"
+        busy={deletingPaper}
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={() => void handleDeletePaper()}
+      />
+
+      {collectionModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleAddPaperToCollection}
+            className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FolderPlus className="w-4 h-4 text-blue-900" />
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Add Paper to Citation Collection
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCollectionModalOpen(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                <div className="font-semibold text-slate-900 line-clamp-2">{paper.title}</div>
+                <div className="text-slate-500 mt-0.5 tabular-nums">
+                  {paper.year || 'n.d.'}
+                  {paper.venue ? ` · ${paper.venue}` : ''}
+                </div>
+              </div>
+
+              {citationCollections.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Existing Citation Collection
+                  </label>
+                  <select
+                    value={targetCollectionId}
+                    onChange={(e) => {
+                      setTargetCollectionId(e.target.value);
+                      setNewCollectionName('');
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                  >
+                    {citationCollections.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.items.length})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {citationCollections.length > 0
+                    ? 'Or Create a New Collection'
+                    : 'New Collection Name'}
+                </label>
+                <input
+                  type="text"
+                  value={newCollectionName}
+                  onChange={(e) => setNewCollectionName(e.target.value)}
+                  placeholder="e.g. Literature Review"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCollectionModalOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-200 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  addingToCollection || (!targetCollectionId && !newCollectionName.trim())
+                }
+                className="px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                {addingToCollection ? 'Saving...' : 'Save to Collection'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

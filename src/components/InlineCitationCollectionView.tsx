@@ -1,0 +1,336 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Bookmark,
+  BookOpen,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import { api } from '../lib/api.ts';
+import { formatAuthorsSummary, formatPaperCitation } from '../lib/citationFormatter.ts';
+import type { CitationCollection, CitationTemplate } from '../types/folio.ts';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
+
+interface InlineCitationCollectionViewProps {
+  collection: CitationCollection;
+  templates: CitationTemplate[];
+  searchInputRef?: React.RefObject<HTMLInputElement | null>;
+  onCollectionsChanged: () => void;
+  onCollectionDeleted: () => void;
+  onOpenLinkedPaper: (paperId: string) => void;
+  onOpenScholar: () => void;
+  onNotify: (msg: string) => void;
+}
+
+function toSafeHttpUrl(raw: string): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function InlineCitationCollectionView({
+  collection,
+  templates,
+  searchInputRef,
+  onCollectionsChanged,
+  onCollectionDeleted,
+  onOpenLinkedPaper,
+  onOpenScholar,
+  onNotify,
+}: InlineCitationCollectionViewProps) {
+  const [filterQuery, setFilterQuery] = useState('');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    templates[0]?.id || 'builtin-apa'
+  );
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingCollection, setDeletingCollection] = useState(false);
+
+  const activeTemplate = useMemo(
+    () => templates.find((t) => t.id === selectedTemplateId) || templates[0],
+    [templates, selectedTemplateId]
+  );
+
+  const filteredItems = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return collection.items;
+    return collection.items.filter((item) => {
+      const authorText = item.authors.map((a) => `${a.first} ${a.last}`).join(' ');
+      return (
+        item.title.toLowerCase().includes(q) ||
+        authorText.toLowerCase().includes(q) ||
+        item.venue.toLowerCase().includes(q) ||
+        item.doi.toLowerCase().includes(q) ||
+        String(item.year ?? '').includes(q)
+      );
+    });
+  }, [collection.items, filterQuery]);
+
+  async function handleRemoveItem(itemId: string) {
+    try {
+      await api.deleteCitationCollectionItem(collection.id, itemId);
+      onCollectionsChanged();
+      onNotify('Removed citation from collection');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not remove citation');
+    }
+  }
+
+  async function handleDeleteCollection() {
+    setDeletingCollection(true);
+    try {
+      await api.deleteCitationCollection(collection.id);
+      setConfirmDeleteOpen(false);
+      onCollectionDeleted();
+      onCollectionsChanged();
+      onNotify(`Deleted collection "${collection.name}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not delete collection');
+    } finally {
+      setDeletingCollection(false);
+    }
+  }
+
+  function handleExport(ext: 'bib' | 'ris') {
+    const tpl = templates.find((t) => t.authorStyle === ext);
+    if (!tpl || filteredItems.length === 0) return;
+    const content = filteredItems.map((item) => formatPaperCitation(item, tpl)).join('\n\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const slug = collection.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    a.download = `${slug || 'citation-collection'}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 bg-white">
+      {/* Toolbar */}
+      <div className="px-6 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-4 shrink-0">
+        <div className="min-w-0 flex items-center gap-3">
+          <Bookmark className="w-4 h-4 text-blue-900 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="font-display text-sm font-semibold text-slate-900 truncate">
+                {collection.name}
+              </h2>
+              <span className="text-xs text-slate-500 font-mono tabular-nums shrink-0">
+                · {collection.items.length} {collection.items.length === 1 ? 'citation' : 'citations'}
+              </span>
+            </div>
+            {collection.description && (
+              <p className="text-xs text-slate-500 truncate">{collection.description}</p>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="relative w-56">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder="Filter citations..."
+              className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-blue-900"
+            />
+          </div>
+
+          <select
+            value={activeTemplate?.id || ''}
+            onChange={(e) => setSelectedTemplateId(e.target.value)}
+            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700"
+          >
+            {templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                Style: {t.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            disabled={filteredItems.length === 0}
+            onClick={() => handleExport('bib')}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            .bib
+          </button>
+
+          <button
+            type="button"
+            disabled={filteredItems.length === 0}
+            onClick={() => handleExport('ris')}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            .ris
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setConfirmDeleteOpen(true)}
+            title="Delete collection"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Delete
+          </button>
+        </div>
+      </div>
+
+      {/* Items */}
+      <div className="flex-1 overflow-y-auto">
+        {collection.items.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center p-10 text-center max-w-md mx-auto">
+            <Bookmark className="w-9 h-9 text-slate-300 mb-3" />
+            <h3 className="font-display text-base font-semibold text-slate-900">
+              No citations in this collection yet
+            </h3>
+            <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+              Save citations from Scholar Search or add existing library papers using the Cite tab
+              or batch selection bar.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenScholar}
+              className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-lg cursor-pointer"
+            >
+              Browse Scholar Search
+            </button>
+          </div>
+        ) : filteredItems.length === 0 ? (
+          <div className="p-10 text-center text-xs text-slate-500">
+            No saved citations match &ldquo;{filterQuery}&rdquo;.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200">
+            {filteredItems.map((item) => {
+              const formatted = activeTemplate
+                ? formatPaperCitation(item, activeTemplate)
+                : item.title;
+              const safeUrl = toSafeHttpUrl(item.landingUrl);
+              return (
+                <div key={item.id} className="px-6 py-4 space-y-2.5 hover:bg-slate-50/50">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-sm font-semibold text-slate-900 leading-snug">
+                        {item.title}
+                      </h3>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
+                        <span>{formatAuthorsSummary(item.authors)}</span>
+                        {item.year && (
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="font-mono tabular-nums text-slate-700">
+                              {item.year}
+                            </span>
+                          </>
+                        )}
+                        {item.venue && (
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="truncate max-w-md">{item.venue}</span>
+                          </>
+                        )}
+                        {item.doi && (
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="font-mono text-slate-500">DOI: {item.doi}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {item.paperId && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenLinkedPaper(item.paperId!)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          Open PDF
+                        </button>
+                      )}
+                      {safeUrl && (
+                        <a
+                          href={safeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open publisher site"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded"
+                        >
+                          Publisher
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(formatted);
+                          setCopiedId(item.id);
+                          setTimeout(() => setCopiedId(null), 1500);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                      >
+                        {copiedId === item.id ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        Copy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveItem(item.id)}
+                        title="Remove from collection"
+                        className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <pre className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs font-mono text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                    {formatted}
+                  </pre>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirmDeleteOpen}
+        title="Delete Citation Collection"
+        description={`Delete "${collection.name}" and its ${collection.items.length} saved citation${collection.items.length === 1 ? '' : 's'}? Linked PDF papers in your library will not be deleted.`}
+        confirmLabel="Delete Collection"
+        busy={deletingCollection}
+        onConfirm={() => void handleDeleteCollection()}
+        onCancel={() => setConfirmDeleteOpen(false)}
+      />
+    </div>
+  );
+}

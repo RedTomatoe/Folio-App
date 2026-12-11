@@ -39,16 +39,12 @@ import {
 import { extractMetadataFromPdf } from './metadata.ts';
 import { createOrBatchNotification, getNotificationsForUser } from './notifications.ts';
 import { placeFileInLibrary } from './organizer.ts';
-import {
-  getUserScholarSettings,
-  importPdfFromUrl,
-  PdfImportBlockedError,
-  saveUserScholarSettings,
-  searchScholarlyPapers,
-} from './scholar.ts';
+import { searchScholarlyPapers } from './scholar.ts';
 import type {
   Author,
   AuthorCitationStyle,
+  CitationCollection,
+  CitationCollectionItem,
   CitationTemplate,
   CommentMention,
   HighlightColor,
@@ -66,7 +62,6 @@ import type {
   UserDriveSettings,
   UserPublic,
   UserRole,
-  UserScholarSettings,
 } from '../src/types/folio.ts';
 
 const uploadStorage = multer.diskStorage({
@@ -372,9 +367,9 @@ function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
     mentionSharedWithMe: access.mentionShared,
     canEdit: access.canEdit,
     ratingSummary: getPaperRatingSummary(row.id, user.id),
+    myDriveLink,
     isPinned: Boolean(favRow),
     pinnedAt: favRow?.pinned_at ?? null,
-    myDriveLink,
     addedAt: row.added_at,
     updatedAt: row.updated_at,
   };
@@ -1351,15 +1346,7 @@ export function createApiRouter(): Router {
       params.push(user.id, user.id, user.id);
     }
 
-    if (scope === 'favourites') {
-      whereClauses.push(
-        `EXISTS (
-          SELECT 1 FROM paper_favourites pf_f
-          WHERE pf_f.paper_id = p.id AND pf_f.user_id = ?
-        )`
-      );
-      params.push(user.id);
-    } else if (scope === 'mine') {
+    if (scope === 'mine') {
       whereClauses.push('p.owner_id = ?');
       params.push(user.id);
     } else if (scope === 'shared') {
@@ -1381,6 +1368,11 @@ export function createApiRouter(): Router {
       params.push(user.id);
     } else if (scope === 'review') {
       whereClauses.push('p.needs_review = 1');
+    } else if (scope === 'favourites') {
+      whereClauses.push(
+        'EXISTS (SELECT 1 FROM paper_favourites pf_f WHERE pf_f.paper_id = p.id AND pf_f.user_id = ?)'
+      );
+      params.push(user.id);
     }
 
     if (yearFilter && !Number.isNaN(yearFilter)) {
@@ -1431,21 +1423,26 @@ export function createApiRouter(): Router {
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-    let orderSecondary = 'p.added_at DESC';
-    if (sort === 'year') orderSecondary = 'COALESCE(p.year, 0) DESC, p.title ASC';
-    if (sort === 'title') orderSecondary = 'p.title COLLATE NOCASE ASC';
-    if (sort === 'author') orderSecondary = 'p.authors_json COLLATE NOCASE ASC';
+    let orderSql = 'ORDER BY is_pinned_sort DESC, pf.pinned_at DESC, p.added_at DESC';
+    if (sort === 'year') {
+      orderSql = 'ORDER BY is_pinned_sort DESC, pf.pinned_at DESC, COALESCE(p.year, 0) DESC, p.title ASC';
+    }
+    if (sort === 'title') {
+      orderSql = 'ORDER BY is_pinned_sort DESC, pf.pinned_at DESC, p.title COLLATE NOCASE ASC';
+    }
+    if (sort === 'author') {
+      orderSql = 'ORDER BY is_pinned_sort DESC, pf.pinned_at DESC, p.authors_json COLLATE NOCASE ASC';
+    }
 
     const rows = db
       .prepare(
         `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name,
-                CASE WHEN pf.paper_id IS NOT NULL THEN 1 ELSE 0 END AS is_pinned_sort,
-                pf.pinned_at AS pinned_at_sort
+                CASE WHEN pf.paper_id IS NOT NULL THEN 1 ELSE 0 END AS is_pinned_sort
          FROM papers p
          JOIN users u ON u.id = p.owner_id
          LEFT JOIN paper_favourites pf ON pf.paper_id = p.id AND pf.user_id = ?
          ${whereSql}
-         ORDER BY is_pinned_sort DESC, pf.pinned_at DESC, ${orderSecondary}`
+         ${orderSql}`
       )
       .all(user.id, ...params) as RawPaperRow[];
 
@@ -1453,7 +1450,7 @@ export function createApiRouter(): Router {
     if (sort === 'rating') {
       hydrated.sort(
         (a, b) =>
-          (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0) ||
+          Number(b.isPinned) - Number(a.isPinned) ||
           (b.ratingSummary.avgOverall ?? -1) - (a.ratingSummary.avgOverall ?? -1) ||
           b.ratingSummary.count - a.ratingSummary.count ||
           a.title.localeCompare(b.title)
@@ -1523,20 +1520,20 @@ export function createApiRouter(): Router {
 
     const yearCounts = new Map<number, number>();
     const folderCounts = new Map<string, number>();
-    let favouritesCount = 0;
     let mineCount = 0;
     let sharedCount = 0;
     let mentionsCount = 0;
     let reviewCount = 0;
+    let favouritesCount = 0;
 
     for (const p of accessible) {
-      if (favSet.has(p.id)) favouritesCount++;
       if (p.owner_id === user.id) mineCount++;
       if (p.owner_id !== user.id && (p.visibility === 'shared_all' || shareSet.has(p.id))) {
         sharedCount++;
       }
       if (mentionSet.has(p.id)) mentionsCount++;
       if (p.needs_review) reviewCount++;
+      if (favSet.has(p.id)) favouritesCount++;
       if (p.year) {
         yearCounts.set(p.year, (yearCounts.get(p.year) || 0) + 1);
       }
@@ -1686,13 +1683,102 @@ export function createApiRouter(): Router {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
+
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO paper_favourites (paper_id, user_id, pinned_at)
        VALUES (?, ?, ?)
        ON CONFLICT(paper_id, user_id) DO UPDATE SET pinned_at = excluded.pinned_at`
     ).run(paperId, user.id, now);
+
     res.json({ isPinned: true, pinnedAt: now });
+  });
+
+  router.post('/papers/batch/favourite', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { paperIds, pinned } = req.body as { paperIds?: string[]; pinned?: boolean };
+    if (!Array.isArray(paperIds) || paperIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one paper' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    ).slice(0, 200);
+    const shouldPin = Boolean(pinned);
+    const now = new Date().toISOString();
+
+    const insertFav = db.prepare(
+      `INSERT INTO paper_favourites (paper_id, user_id, pinned_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(paper_id, user_id) DO UPDATE SET pinned_at = excluded.pinned_at`
+    );
+    const deleteFav = db.prepare(
+      'DELETE FROM paper_favourites WHERE paper_id = ? AND user_id = ?'
+    );
+
+    let updatedCount = 0;
+    const runTx = db.transaction(() => {
+      for (const id of cleanIds) {
+        if (!getPaperAccess(user, id).canRead) continue;
+        if (shouldPin) {
+          insertFav.run(id, user.id, now);
+        } else {
+          deleteFav.run(id, user.id);
+        }
+        updatedCount++;
+      }
+    });
+    runTx();
+
+    res.json({ updatedCount, pinned: shouldPin });
+  });
+
+  router.post('/papers/batch/tags', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { paperIds, tag } = req.body as { paperIds?: string[]; tag?: string };
+    const cleanTag = typeof tag === 'string' ? tag.trim().slice(0, 60) : '';
+    if (!cleanTag) {
+      res.status(400).json({ error: 'Tag name is required' });
+      return;
+    }
+    if (!Array.isArray(paperIds) || paperIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one paper' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    ).slice(0, 200);
+
+    let tagRow = db
+      .prepare('SELECT id FROM tags WHERE name = ? COLLATE NOCASE')
+      .get(cleanTag) as { id: string } | undefined;
+    if (!tagRow) {
+      const newTagId = crypto.randomUUID();
+      db.prepare('INSERT INTO tags (id, name) VALUES (?, ?)').run(newTagId, cleanTag);
+      tagRow = { id: newTagId };
+    }
+
+    const insertPaperTag = db.prepare(
+      'INSERT OR IGNORE INTO paper_tags (paper_id, tag_id) VALUES (?, ?)'
+    );
+
+    let updatedCount = 0;
+    let skippedReadOnly = 0;
+    const runTx = db.transaction(() => {
+      for (const id of cleanIds) {
+        const access = getPaperAccess(user, id);
+        if (!access.canRead) continue;
+        if (!access.canEdit) {
+          skippedReadOnly++;
+          continue;
+        }
+        insertPaperTag.run(id, tagRow!.id);
+        updatedCount++;
+      }
+    });
+    runTx();
+
+    res.json({ updatedCount, skippedReadOnly, tag: cleanTag });
   });
 
   router.delete('/papers/:id/favourite', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1703,6 +1789,7 @@ export function createApiRouter(): Router {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
+
     db.prepare('DELETE FROM paper_favourites WHERE paper_id = ? AND user_id = ?').run(
       paperId,
       user.id
@@ -2829,85 +2916,467 @@ export function createApiRouter(): Router {
     res.json(getNotificationsForUser(req.user!.id));
   });
 
-  // ---------------- GOOGLE SCHOLAR & INSTITUTIONAL ACCESS ----------------
-  router.get('/scholar/settings', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json(getUserScholarSettings(req.user!.id));
-  });
+  // ---------------- CITATION COLLECTIONS ----------------
+  function getUserCitationCollections(userId: string): CitationCollection[] {
+    const colRows = db
+      .prepare(
+        `SELECT id, name, description, created_at, updated_at
+         FROM citation_collections
+         WHERE user_id = ?
+         ORDER BY updated_at DESC, created_at DESC`
+      )
+      .all(userId) as Array<{
+      id: string;
+      name: string;
+      description: string;
+      created_at: string;
+      updated_at: string;
+    }>;
 
-  router.patch('/scholar/settings', requireAuth, (req: AuthenticatedRequest, res) => {
-    try {
-      const body = req.body as Partial<UserScholarSettings>;
-      const updated = saveUserScholarSettings(req.user!.id, body);
-      res.json(updated);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Invalid institutional settings',
+    const itemRows = db
+      .prepare(
+        `SELECT ci.*
+         FROM citation_collection_items ci
+         JOIN citation_collections cc ON cc.id = ci.collection_id
+         WHERE cc.user_id = ?
+         ORDER BY ci.created_at DESC`
+      )
+      .all(userId) as Array<{
+      id: string;
+      collection_id: string;
+      paper_id: string | null;
+      title: string;
+      authors_json: string;
+      year: number | null;
+      venue: string;
+      volume: string;
+      issue: string;
+      pages: string;
+      doi: string;
+      landing_url: string;
+      created_at: string;
+    }>;
+
+    const itemsByCol = new Map<string, CitationCollectionItem[]>();
+    for (const r of itemRows) {
+      let authors: Author[] = [];
+      try {
+        authors = JSON.parse(r.authors_json || '[]') as Author[];
+      } catch {
+        authors = [];
+      }
+      const list = itemsByCol.get(r.collection_id) || [];
+      list.push({
+        id: r.id,
+        collectionId: r.collection_id,
+        paperId: r.paper_id,
+        title: r.title,
+        authors,
+        year: r.year,
+        venue: r.venue,
+        volume: r.volume,
+        issue: r.issue,
+        pages: r.pages,
+        doi: r.doi,
+        landingUrl: r.landing_url,
+        createdAt: r.created_at,
       });
+      itemsByCol.set(r.collection_id, list);
     }
+
+    return colRows.map((c) => ({
+      id: c.id,
+      name: c.name,
+      description: c.description,
+      createdAt: c.created_at,
+      updatedAt: c.updated_at,
+      items: itemsByCol.get(c.id) || [],
+    }));
+  }
+
+  router.get('/citation-collections', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json(getUserCitationCollections(req.user!.id));
   });
 
+  router.post('/citation-collections', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { name, description } = req.body as { name?: string; description?: string };
+    const cleanName = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+    if (!cleanName) {
+      res.status(400).json({ error: 'Collection name is required' });
+      return;
+    }
+    const cleanDesc = typeof description === 'string' ? description.trim().slice(0, 400) : '';
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO citation_collections (id, user_id, name, description, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(id, user.id, cleanName, cleanDesc, now, now);
+
+    res.status(201).json({
+      id,
+      name: cleanName,
+      description: cleanDesc,
+      createdAt: now,
+      updatedAt: now,
+      items: [],
+    });
+  });
+
+  router.delete('/citation-collections/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const colId = String(req.params.id);
+    const existing = db
+      .prepare('SELECT id FROM citation_collections WHERE id = ? AND user_id = ?')
+      .get(colId, user.id) as { id: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Citation collection not found' });
+      return;
+    }
+    db.prepare('DELETE FROM citation_collections WHERE id = ? AND user_id = ?').run(colId, user.id);
+    res.json({ ok: true });
+  });
+
+  router.post('/citation-collections/:id/items', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const colId = String(req.params.id);
+    const col = db
+      .prepare('SELECT id FROM citation_collections WHERE id = ? AND user_id = ?')
+      .get(colId, user.id) as { id: string } | undefined;
+    if (!col) {
+      res.status(404).json({ error: 'Citation collection not found' });
+      return;
+    }
+
+    const body = req.body as {
+      paperId?: string | null;
+      title?: string;
+      authors?: Author[];
+      year?: number | null;
+      venue?: string;
+      volume?: string;
+      issue?: string;
+      pages?: string;
+      doi?: string;
+      landingUrl?: string;
+    };
+
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 500) : '';
+    if (!title) {
+      res.status(400).json({ error: 'Citation title is required' });
+      return;
+    }
+
+    const authors = Array.isArray(body.authors)
+      ? body.authors
+          .filter(
+            (a): a is Author =>
+              Boolean(a) && (typeof a.first === 'string' || typeof a.last === 'string')
+          )
+          .slice(0, 50)
+          .map((a) => ({
+            first: String(a.first || '').trim().slice(0, 100),
+            last: String(a.last || '').trim().slice(0, 100),
+          }))
+      : [];
+
+    const doi = typeof body.doi === 'string' ? body.doi.trim().slice(0, 200) : '';
+    const year =
+      typeof body.year === 'number' && Number.isInteger(body.year) && body.year > 1400
+        ? body.year
+        : null;
+    const rawLanding = typeof body.landingUrl === 'string' ? body.landingUrl.trim() : '';
+    let landingUrl = '';
+    if (rawLanding) {
+      try {
+        const parsed = new URL(rawLanding);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          landingUrl = parsed.toString().slice(0, 1000);
+        }
+      } catch {
+        landingUrl = '';
+      }
+    }
+
+    // Deduplicate within collection by DOI or normalized title+year
+    const existingItems = db
+      .prepare(
+        'SELECT id, collection_id, paper_id, title, authors_json, year, venue, volume, issue, pages, doi, landing_url, created_at FROM citation_collection_items WHERE collection_id = ?'
+      )
+      .all(colId) as Array<{
+      id: string;
+      collection_id: string;
+      paper_id: string | null;
+      title: string;
+      authors_json: string;
+      year: number | null;
+      venue: string;
+      volume: string;
+      issue: string;
+      pages: string;
+      doi: string;
+      landing_url: string;
+      created_at: string;
+    }>;
+
+    const normTitle = title.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const duplicate = existingItems.find((it) => {
+      if (doi && it.doi && it.doi.toLowerCase() === doi.toLowerCase()) return true;
+      return (
+        it.title.toLowerCase().replace(/[^a-z0-9]/g, '') === normTitle &&
+        (it.year ?? null) === year
+      );
+    });
+
+    if (duplicate) {
+      let parsedAuthors: Author[] = [];
+      try {
+        parsedAuthors = JSON.parse(duplicate.authors_json || '[]') as Author[];
+      } catch {
+        parsedAuthors = [];
+      }
+      res.json({
+        duplicate: true,
+        item: {
+          id: duplicate.id,
+          collectionId: duplicate.collection_id,
+          paperId: duplicate.paper_id,
+          title: duplicate.title,
+          authors: parsedAuthors,
+          year: duplicate.year,
+          venue: duplicate.venue,
+          volume: duplicate.volume,
+          issue: duplicate.issue,
+          pages: duplicate.pages,
+          doi: duplicate.doi,
+          landingUrl: duplicate.landing_url,
+          createdAt: duplicate.created_at,
+        },
+      });
+      return;
+    }
+
+    let safePaperId: string | null = null;
+    if (typeof body.paperId === 'string' && body.paperId) {
+      if (getPaperAccess(user, body.paperId).canRead) {
+        safePaperId = body.paperId;
+      }
+    }
+
+    const itemId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const venue = typeof body.venue === 'string' ? body.venue.trim().slice(0, 300) : '';
+    const volume = typeof body.volume === 'string' ? body.volume.trim().slice(0, 60) : '';
+    const issue = typeof body.issue === 'string' ? body.issue.trim().slice(0, 60) : '';
+    const pages = typeof body.pages === 'string' ? body.pages.trim().slice(0, 60) : '';
+
+    db.prepare(
+      `INSERT INTO citation_collection_items (
+        id, collection_id, paper_id, title, authors_json, year, venue, volume, issue, pages, doi, landing_url, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      itemId,
+      colId,
+      safePaperId,
+      title,
+      JSON.stringify(authors),
+      year,
+      venue,
+      volume,
+      issue,
+      pages,
+      doi,
+      landingUrl,
+      now
+    );
+
+    db.prepare('UPDATE citation_collections SET updated_at = ? WHERE id = ?').run(now, colId);
+
+    res.status(201).json({
+      duplicate: false,
+      item: {
+        id: itemId,
+        collectionId: colId,
+        paperId: safePaperId,
+        title,
+        authors,
+        year,
+        venue,
+        volume,
+        issue,
+        pages,
+        doi,
+        landingUrl,
+        createdAt: now,
+      },
+    });
+  });
+
+  router.delete(
+    '/citation-collections/:id/items/:itemId',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const user = req.user!;
+      const colId = String(req.params.id);
+      const itemId = String(req.params.itemId);
+      const col = db
+        .prepare('SELECT id FROM citation_collections WHERE id = ? AND user_id = ?')
+        .get(colId, user.id) as { id: string } | undefined;
+      if (!col) {
+        res.status(404).json({ error: 'Citation collection not found' });
+        return;
+      }
+
+      db.prepare('DELETE FROM citation_collection_items WHERE id = ? AND collection_id = ?').run(
+        itemId,
+        colId
+      );
+      res.json({ ok: true });
+    }
+  );
+
+  router.post(
+    '/citation-collections/:id/items/batch',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const user = req.user!;
+      const colId = String(req.params.id);
+      const col = db
+        .prepare('SELECT id FROM citation_collections WHERE id = ? AND user_id = ?')
+        .get(colId, user.id) as { id: string } | undefined;
+      if (!col) {
+        res.status(404).json({ error: 'Citation collection not found' });
+        return;
+      }
+
+      const { paperIds } = req.body as { paperIds?: string[] };
+      if (!Array.isArray(paperIds) || paperIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one paper' });
+        return;
+      }
+      const cleanIds = Array.from(
+        new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+      ).slice(0, 200);
+
+      const existingItems = db
+        .prepare(
+          'SELECT paper_id, title, year, doi FROM citation_collection_items WHERE collection_id = ?'
+        )
+        .all(colId) as Array<{
+        paper_id: string | null;
+        title: string;
+        year: number | null;
+        doi: string;
+      }>;
+
+      const existingPaperIds = new Set(
+        existingItems.map((e) => e.paper_id).filter((id): id is string => Boolean(id))
+      );
+      const existingDois = new Set(
+        existingItems.map((e) => e.doi.toLowerCase()).filter(Boolean)
+      );
+      const existingTitleYears = new Set(
+        existingItems.map(
+          (e) => `${e.title.toLowerCase().replace(/[^a-z0-9]/g, '')}:${e.year ?? ''}`
+        )
+      );
+
+      const selectPaper = db.prepare(
+        'SELECT id, title, authors_json, year, venue, volume, issue, pages, doi FROM papers WHERE id = ?'
+      );
+      const insertItem = db.prepare(
+        `INSERT INTO citation_collection_items (
+          id, collection_id, paper_id, title, authors_json, year, venue, volume, issue, pages, doi, landing_url, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const now = new Date().toISOString();
+      let addedCount = 0;
+      let skippedCount = 0;
+
+      const runTx = db.transaction(() => {
+        for (const paperId of cleanIds) {
+          if (!getPaperAccess(user, paperId).canRead) continue;
+          const p = selectPaper.get(paperId) as
+            | {
+                id: string;
+                title: string;
+                authors_json: string;
+                year: number | null;
+                venue: string;
+                volume: string;
+                issue: string;
+                pages: string;
+                doi: string;
+              }
+            | undefined;
+          if (!p) continue;
+
+          const normKey = `${p.title.toLowerCase().replace(/[^a-z0-9]/g, '')}:${p.year ?? ''}`;
+          const doiLower = (p.doi || '').trim().toLowerCase();
+
+          if (
+            existingPaperIds.has(p.id) ||
+            (doiLower && existingDois.has(doiLower)) ||
+            existingTitleYears.has(normKey)
+          ) {
+            skippedCount++;
+            continue;
+          }
+
+          const landingUrl = doiLower ? `https://doi.org/${p.doi.trim()}` : '';
+          insertItem.run(
+            crypto.randomUUID(),
+            colId,
+            p.id,
+            p.title,
+            p.authors_json || '[]',
+            p.year,
+            p.venue || '',
+            p.volume || '',
+            p.issue || '',
+            p.pages || '',
+            p.doi || '',
+            landingUrl,
+            now
+          );
+
+          existingPaperIds.add(p.id);
+          if (doiLower) existingDois.add(doiLower);
+          existingTitleYears.add(normKey);
+          addedCount++;
+        }
+
+        if (addedCount > 0) {
+          db.prepare('UPDATE citation_collections SET updated_at = ? WHERE id = ?').run(now, colId);
+        }
+      });
+      runTx();
+
+      res.json({ addedCount, skippedCount });
+    }
+  );
+
+  // ---------------- SCHOLAR PAPER SEARCH ----------------
   router.get('/scholar/search', requireAuth, async (req: AuthenticatedRequest, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {
       res.status(400).json({ error: 'Enter a search query' });
       return;
     }
-    const yearRaw = typeof req.query.yearFrom === 'string' ? Number(req.query.yearFrom) : null;
-    const yearFrom = yearRaw && !Number.isNaN(yearRaw) ? yearRaw : null;
-    const oaOnly = req.query.oaOnly === 'true' || req.query.oaOnly === '1';
+    const yearFromRaw = typeof req.query.yearFrom === 'string' ? Number(req.query.yearFrom) : null;
+    const yearFrom =
+      yearFromRaw && !Number.isNaN(yearFromRaw) && yearFromRaw > 1900 ? yearFromRaw : null;
+    const oaOnly = req.query.oaOnly === 'true';
 
     try {
-      const results = await searchScholarlyPapers(q, { yearFrom, oaOnly, limit: 15 });
+      const results = await searchScholarlyPapers(q, { yearFrom, oaOnly, limit: 18 });
       res.json({ results });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Scholarly search failed',
-      });
-    }
-  });
-
-  router.post('/scholar/import-url', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const { url, visibility, titleHint, doi, alternateUrls } = req.body as {
-      url?: string;
-      visibility?: PaperVisibility;
-      titleHint?: string;
-      doi?: string;
-      alternateUrls?: string[];
-    };
-
-    if (!url || typeof url !== 'string' || !url.trim()) {
-      res.status(400).json({ error: 'A PDF URL or DOI is required' });
-      return;
-    }
-
-    const cleanVisibility: PaperVisibility =
-      visibility === 'shared_all' ? 'shared_all' : 'private';
-
-    try {
-      const result = await importPdfFromUrl(url.trim(), req.user!.id, cleanVisibility, {
-        titleHint: typeof titleHint === 'string' ? titleHint : undefined,
-        doi: typeof doi === 'string' ? doi : undefined,
-        alternateUrls: Array.isArray(alternateUrls)
-          ? alternateUrls.filter((u): u is string => typeof u === 'string')
-          : undefined,
-      });
-      if (result.status === 'error') {
-        res.status(400).json({ error: result.message });
-        return;
-      }
-      res.json(result);
-    } catch (err) {
-      if (err instanceof PdfImportBlockedError) {
-        res.status(422).json({
-          error: err.message,
-          blockedByRemote: true,
-          openInBrowserUrl: err.openInBrowserUrl,
-          statusCode: err.statusCode,
-        });
-        return;
-      }
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to import PDF from URL',
+        error: err instanceof Error ? err.message : 'Scholarly search temporarily unavailable',
       });
     }
   });

@@ -1,4 +1,32 @@
-import type { Author, AuthorCitationStyle, CitationTemplate, PaperRecord } from '../types/folio.ts';
+import type {
+  Author,
+  AuthorCitationStyle,
+  CitationSource,
+  CitationTemplate,
+} from '../types/folio.ts';
+
+export function parseAuthorNamesToObjects(names: string[]): Author[] {
+  return (names || [])
+    .map((raw) => raw.trim())
+    .filter(Boolean)
+    .map((name) => {
+      if (name.includes(',')) {
+        const [lastPart, ...firstParts] = name.split(',');
+        return {
+          first: firstParts.join(' ').trim(),
+          last: lastPart.trim(),
+        };
+      }
+      const parts = name.split(/\s+/).filter(Boolean);
+      if (parts.length === 1) {
+        return { first: '', last: parts[0] };
+      }
+      return {
+        first: parts.slice(0, -1).join(' '),
+        last: parts[parts.length - 1],
+      };
+    });
+}
 
 function toInitials(firstName: string, withDots = true): string {
   const parts = firstName
@@ -72,7 +100,7 @@ function formatAuthorsForStyle(
   return `${rest}${sep}${last}`;
 }
 
-export function buildCiteKey(paper: PaperRecord): string {
+export function buildCiteKey(paper: CitationSource): string {
   const firstLast = (paper.authors[0]?.last || 'unknown')
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
@@ -86,7 +114,7 @@ export function buildCiteKey(paper: PaperRecord): string {
 }
 
 export function formatPaperCitation(
-  paper: PaperRecord,
+  paper: CitationSource,
   template: CitationTemplate,
   overrideEtAl?: number
 ): string {

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import type { PasswordResetRequestItem, UserPublic, UserRole } from '../types/folio.ts';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 interface UserManagementViewProps {
   currentUser: UserPublic;
@@ -51,6 +52,8 @@ export function UserManagementView({
     detail: string;
   } | null>(null);
   const [copiedIssuedCode, setCopiedIssuedCode] = useState(false);
+  const [pendingDeleteUser, setPendingDeleteUser] = useState<UserPublic | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
 
   async function loadUsers() {
     setLoading(true);
@@ -182,14 +185,19 @@ export function UserManagementView({
     }
   }
 
-  async function handleDeleteUser(user: UserPublic) {
+  async function handleConfirmDeleteUser() {
+    if (!pendingDeleteUser) return;
+    setDeletingUser(true);
     try {
-      await api.deleteUser(user.id);
-      setUsers((prev) => prev.filter((u) => u.id !== user.id));
+      await api.deleteUser(pendingDeleteUser.id);
+      setUsers((prev) => prev.filter((u) => u.id !== pendingDeleteUser.id));
       onUsersChanged();
-      onNotify(`Removed user @${user.username}`);
+      onNotify(`Removed user @${pendingDeleteUser.username}`);
+      setPendingDeleteUser(null);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not remove user');
+    } finally {
+      setDeletingUser(false);
     }
   }
 
@@ -475,7 +483,7 @@ export function UserManagementView({
                             {!isSelf && (
                               <button
                                 type="button"
-                                onClick={() => handleDeleteUser(u)}
+                                onClick={() => setPendingDeleteUser(u)}
                                 title="Delete user"
                                 className="p-1.5 text-slate-500 hover:text-red-700 rounded cursor-pointer"
                               >
@@ -636,6 +644,20 @@ export function UserManagementView({
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteUser)}
+        title="Delete User Account"
+        description={
+          pendingDeleteUser
+            ? `Remove @${pendingDeleteUser.username} (${pendingDeleteUser.displayName}) from this workspace?`
+            : ''
+        }
+        confirmLabel="Delete User"
+        busy={deletingUser}
+        onCancel={() => setPendingDeleteUser(null)}
+        onConfirm={() => void handleConfirmDeleteUser()}
+      />
     </div>
   );
 }

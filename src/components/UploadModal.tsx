@@ -41,6 +41,18 @@ export function UploadModal({ onClose, onIngested }: UploadModalProps) {
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !uploading) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [uploading, onClose]);
+
   function addFiles(fileList: FileList | null) {
     if (!fileList) return;
     const pdfs = Array.from(fileList).filter(
