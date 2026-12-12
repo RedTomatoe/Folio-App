@@ -41,9 +41,10 @@ COPY --from=builder --chown=node:node /app/server.ts ./server.ts
 COPY --from=builder --chown=node:node /app/package.json ./package.json
 COPY --from=builder --chown=node:node /app/tsconfig.json ./tsconfig.json
 COPY --from=builder --chown=node:node /app/metadata.json ./metadata.json
-COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN mkdir -p /data /data/inbox /data/library \
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /data /data/inbox /data/library \
     && chown node:node /app /data /data/inbox /data/library
 
 EXPOSE 3000

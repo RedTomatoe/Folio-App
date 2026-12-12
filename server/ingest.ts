@@ -10,6 +10,9 @@ import { placeFileInLibrary } from './organizer.ts';
 import type { PaperVisibility } from '../src/types/folio.ts';
 
 let watcher: FSWatcher | null = null;
+let fallbackPollTimer: NodeJS.Timeout | null = null;
+let pollingFallbackActive = false;
+let pollScanInFlight = false;
 const processingPaths = new Set<string>();
 
 function computeSha256(filePath: string): string {
@@ -147,18 +150,38 @@ export async function scanInboxNow(fallbackOwnerId?: string): Promise<IngestResu
   return results;
 }
 
-export function startInboxWatcher(): void {
+function startPollingFallback(): void {
+  if (fallbackPollTimer) return;
+  fallbackPollTimer = setInterval(() => {
+    if (pollScanInFlight) return;
+    const settings = getSettings();
+    if (!settings.autoWatchInbox) return;
+    pollScanInFlight = true;
+    void scanInboxNow()
+      .catch(() => {})
+      .finally(() => {
+        pollScanInFlight = false;
+      });
+  }, 5000);
+  fallbackPollTimer.unref();
+}
+
+function attachWatcher(usePolling: boolean): void {
   if (watcher) return;
-  watcher = chokidar.watch(INBOX_DIR, {
+  const activeWatcher = chokidar.watch(INBOX_DIR, {
     ignoreInitial: true,
-    depth: 1,
+    depth: 0,
+    usePolling,
+    interval: usePolling ? 4000 : undefined,
+    binaryInterval: usePolling ? 4000 : undefined,
     awaitWriteFinish: {
       stabilityThreshold: 1200,
       pollInterval: 250,
     },
   });
+  watcher = activeWatcher;
 
-  watcher.on('add', async (filePath) => {
+  activeWatcher.on('add', async (filePath) => {
     const settings = getSettings();
     if (!settings.autoWatchInbox) return;
     if (!filePath.toLowerCase().endsWith('.pdf')) return;
@@ -168,13 +191,54 @@ export function startInboxWatcher(): void {
     if (!adminId) return;
     await ingestPdfFile(filePath, base, adminId, 'private', true);
   });
+
+  activeWatcher.on('error', (err) => {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`Inbox watcher error (${code || 'UNKNOWN'}: ${message})`);
+
+    if (watcher === activeWatcher) {
+      watcher = null;
+    }
+    void activeWatcher.close().catch(() => {});
+
+    if (!usePolling && !pollingFallbackActive) {
+      pollingFallbackActive = true;
+      console.warn('Falling back to polling mode for inbox directory (no native file watchers required).');
+      try {
+        attachWatcher(true);
+      } catch {
+        startPollingFallback();
+      }
+      return;
+    }
+
+    startPollingFallback();
+  });
+}
+
+export function startInboxWatcher(): void {
+  if (watcher || fallbackPollTimer) return;
+  const forcePolling = process.env.FOLIO_INBOX_POLLING === 'true';
+  try {
+    attachWatcher(forcePolling);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`Failed to initialize inbox watcher (${message}); using polling fallback.`);
+    startPollingFallback();
+  }
 }
 
 export function stopInboxWatcher(): void {
   if (watcher) {
-    void watcher.close();
+    void watcher.close().catch(() => {});
     watcher = null;
   }
+  if (fallbackPollTimer) {
+    clearInterval(fallbackPollTimer);
+    fallbackPollTimer = null;
+  }
+  pollingFallbackActive = false;
 }
 
 export function reorganizeLibraryOnDisk(): number {
