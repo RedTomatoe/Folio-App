@@ -10,7 +10,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import { formatAuthorsSummary, formatPaperCitation } from '../lib/citationFormatter.ts';
+import {
+  downloadTextFile,
+  findExportTemplate,
+  formatAuthorsSummary,
+  formatCitationListPlainText,
+  formatPaperCitation,
+} from '../lib/citationFormatter.ts';
 import type {
   AuthorCitationStyle,
   CitationCollection,
@@ -192,18 +198,24 @@ export function CitationStudioView({
     }
   }
 
+  function handleCiteAllCollection() {
+    if (!collectionTemplate || !activeCollection || activeCollection.items.length === 0) return;
+    const text = formatCitationListPlainText(activeCollection.items, collectionTemplate);
+    void navigator.clipboard.writeText(text);
+    setCopiedId('collection-all');
+    setTimeout(() => setCopiedId(null), 1800);
+    onNotify(
+      `Copied ${activeCollection.items.length} ${activeCollection.items.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
+    );
+  }
+
   function handleExportCollection(ext: 'bib' | 'ris') {
-    const tpl = templates.find((t) => t.authorStyle === ext);
-    if (!tpl || !activeCollection || activeCollection.items.length === 0) return;
-    const content = activeCollection.items.map((item) => formatPaperCitation(item, tpl)).join('\n\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
+    if (!activeCollection || activeCollection.items.length === 0) return;
+    const tpl = findExportTemplate(templates, ext);
+    const content = formatCitationListPlainText(activeCollection.items, tpl);
     const slug = activeCollection.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    a.download = `${slug || 'citation-collection'}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(`${slug || 'citation-collection'}.${ext}`, content);
+    onNotify(`Exported ${activeCollection.items.length} citation(s) to .${ext}`);
   }
 
   async function handleSaveTemplate(e: React.FormEvent) {
@@ -253,17 +265,23 @@ export function CitationStudioView({
     }
   }
 
+  function handleCiteAllLibrary() {
+    if (!collectionTemplate || papers.length === 0) return;
+    const text = formatCitationListPlainText(papers, collectionTemplate);
+    void navigator.clipboard.writeText(text);
+    setCopiedId('library-all');
+    setTimeout(() => setCopiedId(null), 1800);
+    onNotify(
+      `Copied ${papers.length} ${papers.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
+    );
+  }
+
   function handleBatchExport(ext: 'bib' | 'ris') {
-    const tpl = templates.find((t) => t.authorStyle === ext);
-    if (!tpl || papers.length === 0) return;
-    const content = papers.map((p) => formatPaperCitation(p, tpl)).join('\n\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `folio-library-${papers.length}-refs.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    if (papers.length === 0) return;
+    const tpl = findExportTemplate(templates, ext);
+    const content = formatCitationListPlainText(papers, tpl);
+    downloadTextFile(`folio-library-${papers.length}-refs.${ext}`, content);
+    onNotify(`Exported ${papers.length} paper(s) to .${ext}`);
   }
 
   return (
@@ -305,6 +323,19 @@ export function CitationStudioView({
             </button>
           </div>
 
+          <button
+            type="button"
+            disabled={papers.length === 0}
+            onClick={handleCiteAllLibrary}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {copiedId === 'library-all' ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : (
+              <Copy className="w-3.5 h-3.5" />
+            )}
+            {copiedId === 'library-all' ? 'Copied' : `Cite All (${papers.length})`}
+          </button>
           <button
             type="button"
             disabled={papers.length === 0}
@@ -470,6 +501,19 @@ export function CitationStudioView({
                         </option>
                       ))}
                     </select>
+                    <button
+                      type="button"
+                      disabled={activeCollection.items.length === 0}
+                      onClick={handleCiteAllCollection}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {copiedId === 'collection-all' ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      {copiedId === 'collection-all' ? 'Copied' : 'Cite All'}
+                    </button>
                     <button
                       type="button"
                       disabled={activeCollection.items.length === 0}

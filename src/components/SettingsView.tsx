@@ -84,7 +84,7 @@ export function SettingsView({
 
   // Global Admin Library Settings state
   const [folderStructure, setFolderStructure] = useState<FolderStructure>(
-    settings?.folderStructure || 'year_author_title'
+    settings?.folderStructure || 'flat_author_year_title'
   );
   const [namingPattern, setNamingPattern] = useState<NamingPattern>(
     settings?.namingPattern || 'author_year_title'
@@ -757,9 +757,9 @@ export function SettingsView({
                 onChange={(e) => setFolderStructure(e.target.value as FolderStructure)}
                 className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
               >
+                <option value="flat_author_year_title">Single Library Folder (no subfolders)</option>
                 <option value="year_author_title">By Year Folder (2024 / Author - Year - Title.pdf)</option>
                 <option value="author_year_title">By First Author Folder (Vaswani / Author - Year - Title.pdf)</option>
-                <option value="flat_author_year_title">Single Library Folder (no subfolders)</option>
               </select>
             </div>
 

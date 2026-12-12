@@ -250,7 +250,7 @@ ensureColumn('comments', 'quote_rects_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('paper_ratings', 'created_at', "TEXT NOT NULL DEFAULT ''");
 
 const defaultSettings: Record<string, string> = {
-  folderStructure: 'year_author_title',
+  folderStructure: 'flat_author_year_title',
   namingPattern: 'author_year_title',
   enableCrossref: 'true',
   enableGeminiFallback: 'true',
@@ -356,7 +356,7 @@ export function getSettings(): LibrarySettings {
   }>;
   const map = new Map(rows.map((r) => [r.key, r.value]));
   return {
-    folderStructure: (map.get('folderStructure') as FolderStructure) || 'year_author_title',
+    folderStructure: (map.get('folderStructure') as FolderStructure) || 'flat_author_year_title',
     namingPattern: (map.get('namingPattern') as NamingPattern) || 'author_year_title',
     enableCrossref: map.get('enableCrossref') !== 'false',
     enableGeminiFallback: map.get('enableGeminiFallback') !== 'false',

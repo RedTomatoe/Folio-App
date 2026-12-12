@@ -53,11 +53,11 @@ export function buildStructuredRelativePath(
   switch (settings.folderStructure) {
     case 'author_year_title':
       return path.posix.join(firstAuthorFolder, filename);
-    case 'flat_author_year_title':
-      return filename;
     case 'year_author_title':
-    default:
       return path.posix.join(yearLabel, filename);
+    case 'flat_author_year_title':
+    default:
+      return filename;
   }
 }
 

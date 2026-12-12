@@ -11,11 +11,12 @@ import {
   BookmarkPlus,
   BookOpen,
   Calendar,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
   FilePlus2,
-  Folder,
   FolderPlus,
   FolderSync,
   KeyRound,
@@ -44,7 +45,12 @@ import { UploadModal } from './components/UploadModal.tsx';
 import { UserManagementView } from './components/UserManagementView.tsx';
 import { WelcomeAuthPage } from './components/WelcomeAuthPage.tsx';
 import { api, setAuthToken } from './lib/api.ts';
-import { formatAuthorsSummary, formatPaperCitation } from './lib/citationFormatter.ts';
+import {
+  downloadTextFile,
+  findExportTemplate,
+  formatAuthorsSummary,
+  formatCitationListPlainText,
+} from './lib/citationFormatter.ts';
 import { signOutGoogleDrive } from './lib/googleDriveAuth.tsx';
 import type {
   CitationCollection,
@@ -62,7 +68,7 @@ import type {
 
 type NavView = 'library' | 'scholar' | 'citations' | 'users' | 'settings';
 type LibraryScope = 'all' | 'favourites' | 'mine' | 'shared' | 'mentions' | 'review';
-type SidebarSectionKey = 'collections' | 'citations' | 'folders' | 'years' | 'tags';
+type SidebarSectionKey = 'collections' | 'citations' | 'years' | 'tags';
 
 const SIDEBAR_SECTIONS_KEY = 'folio_sidebar_sections_v1';
 
@@ -70,7 +76,6 @@ function loadSidebarSections(): Record<SidebarSectionKey, boolean> {
   const fallback: Record<SidebarSectionKey, boolean> = {
     collections: true,
     citations: true,
-    folders: true,
     years: true,
     tags: true,
   };
@@ -81,7 +86,6 @@ function loadSidebarSections(): Record<SidebarSectionKey, boolean> {
     return {
       collections: parsed.collections ?? true,
       citations: parsed.citations ?? true,
-      folders: parsed.folders ?? true,
       years: parsed.years ?? true,
       tags: parsed.tags ?? true,
     };
@@ -101,7 +105,6 @@ export default function App() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [selectedTag, setSelectedTag] = useState<string>('');
-  const [selectedFolder, setSelectedFolder] = useState<string>('');
   const [sortBy, setSortBy] = useState<'addedAt' | 'year' | 'title' | 'author' | 'rating'>('addedAt');
 
   const [papers, setPapers] = useState<PaperRecord[]>([]);
@@ -176,6 +179,8 @@ export default function App() {
   const [batchCollectionTargetId, setBatchCollectionTargetId] = useState('');
   const [batchNewCollectionName, setBatchNewCollectionName] = useState('');
   const [batchWorking, setBatchWorking] = useState(false);
+  const [citeStyleId, setCiteStyleId] = useState('');
+  const [copiedCiteKey, setCopiedCiteKey] = useState<'batch' | 'collection' | null>(null);
 
   // Search input refs for keyboard shortcut `/`
   const librarySearchRef = useRef<HTMLInputElement | null>(null);
@@ -263,7 +268,6 @@ export default function App() {
           scope,
           year: selectedYear,
           tag: selectedTag,
-          folder: selectedFolder,
           sort: sortBy,
         }),
         api.getFacets(),
@@ -275,7 +279,7 @@ export default function App() {
     } finally {
       setLoadingPapers(false);
     }
-  }, [currentUser, debouncedQuery, scope, selectedYear, selectedTag, selectedFolder, sortBy, notify]);
+  }, [currentUser, debouncedQuery, scope, selectedYear, selectedTag, sortBy, notify]);
 
   useEffect(() => {
     if (currentUser) {
@@ -301,7 +305,7 @@ export default function App() {
     setSelectedPaperIds(new Set());
     setBatchTagOpen(false);
     setBatchTagInput('');
-  }, [scope, selectedYear, selectedTag, selectedFolder, debouncedQuery, selectedCitationCollectionId]);
+  }, [scope, selectedYear, selectedTag, debouncedQuery, selectedCitationCollectionId]);
 
   function toggleSidebarSection(key: SidebarSectionKey) {
     setSidebarSections((prev) => {
@@ -478,7 +482,6 @@ export default function App() {
     setDebouncedQuery('');
     setSelectedYear(null);
     setSelectedTag('');
-    setSelectedFolder('');
     setSelectedCitationCollectionId(null);
     setSelectedPaperIds(new Set());
     setNotifications([]);
@@ -610,18 +613,40 @@ export default function App() {
     }
   }
 
+  const plainTextTemplates = templates.filter(
+    (t) => t.authorStyle !== 'bibtex' && t.authorStyle !== 'ris'
+  );
+  const activeCiteTemplate =
+    plainTextTemplates.find((t) => t.id === citeStyleId) ||
+    plainTextTemplates[0] ||
+    templates[0];
+
+  async function handleCopyCitationsPlainText(
+    targetPapers: PaperRecord[],
+    sourceKey: 'batch' | 'collection'
+  ) {
+    if (!activeCiteTemplate || targetPapers.length === 0) return;
+    const text = formatCitationListPlainText(targetPapers, activeCiteTemplate);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCiteKey(sourceKey);
+      setTimeout(() => {
+        setCopiedCiteKey((prev) => (prev === sourceKey ? null : prev));
+      }, 1800);
+      notify(
+        `Copied ${targetPapers.length} ${targetPapers.length === 1 ? 'citation' : 'citations'} (${activeCiteTemplate.name})`
+      );
+    } catch {
+      notify('Could not write citations to clipboard');
+    }
+  }
+
   function handleBatchExport(ext: 'bib' | 'ris') {
     const selected = papers.filter((p) => selectedPaperIds.has(p.id));
-    const tpl = templates.find((t) => t.authorStyle === ext);
-    if (!tpl || selected.length === 0) return;
-    const content = selected.map((p) => formatPaperCitation(p, tpl)).join('\n\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `folio-selected-${selected.length}-refs.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    if (selected.length === 0) return;
+    const tpl = findExportTemplate(templates, ext);
+    const content = formatCitationListPlainText(selected, tpl);
+    downloadTextFile(`folio-selected-${selected.length}-refs.${ext}`, content);
     notify(`Exported ${selected.length} paper${selected.length === 1 ? '' : 's'} to .${ext}`);
   }
 
@@ -1186,71 +1211,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Section 3: Folders */}
-                {facets.folders.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200/80">
-                    <div className="flex items-center justify-between px-2 py-1">
-                      <button
-                        type="button"
-                        onClick={() => toggleSidebarSection('folders')}
-                        className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 uppercase tracking-wide cursor-pointer"
-                      >
-                        {sidebarSections.folders ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-                        )}
-                        Folders
-                      </button>
-                      {selectedFolder && (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedFolder('')}
-                          className="text-[11px] text-blue-900 hover:underline cursor-pointer"
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </div>
-                    {sidebarSections.folders && (
-                      <div className="mt-1 space-y-0.5 text-xs">
-                        {facets.folders.map((f) => {
-                          const active = !activeCitationCollection && selectedFolder === f.name;
-                          return (
-                            <button
-                              key={f.name}
-                              type="button"
-                              onClick={() => {
-                                setSelectedCitationCollectionId(null);
-                                setSelectedPaper(null);
-                                setSelectedFolder((prev) => (prev === f.name ? '' : f.name));
-                              }}
-                              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
-                                active
-                                  ? 'bg-white text-blue-900 font-semibold border border-slate-200'
-                                  : 'text-slate-700 hover:bg-slate-100'
-                              }`}
-                            >
-                              <span className="inline-flex items-center gap-2 truncate">
-                                <Folder
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    active ? 'text-blue-900' : 'text-slate-400'
-                                  }`}
-                                />
-                                <span className="truncate">{f.name}</span>
-                              </span>
-                              <span className="font-mono tabular-nums text-slate-400 shrink-0 ml-2">
-                                {f.count}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Section 4: Years */}
+                {/* Section 3: Years */}
                 {facets.years.length > 0 && (
                   <div className="pt-2 border-t border-slate-200/80">
                     <div className="flex items-center justify-between px-2 py-1">
@@ -1413,7 +1374,7 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <select
                       value={sortBy}
                       onChange={(e) =>
@@ -1430,11 +1391,48 @@ export default function App() {
                       <option value="author">Sort: Author</option>
                     </select>
 
+                    {papers.length > 0 && activeCiteTemplate && (
+                      <div className="inline-flex items-center gap-1.5">
+                        {plainTextTemplates.length > 1 && (
+                          <select
+                            aria-label="Citation style"
+                            value={activeCiteTemplate.id}
+                            onChange={(e) => setCiteStyleId(e.target.value)}
+                            className="px-2.5 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 max-w-[140px]"
+                          >
+                            {plainTextTemplates.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCitationsPlainText(papers, 'collection')}
+                          title="Copy plain-text citations for all papers in the current view"
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {copiedCiteKey === 'collection' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700" />
+                              Copied ({papers.length})
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5 text-slate-500" />
+                              Cite All ({papers.length})
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       onClick={handleQuickScan}
                       disabled={scanningInbox}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <FolderSync
                         className={`w-3.5 h-3.5 ${scanningInbox ? 'animate-spin' : ''}`}
@@ -1557,9 +1555,34 @@ export default function App() {
 
                         <button
                           type="button"
+                          disabled={batchWorking || !activeCiteTemplate}
+                          onClick={() =>
+                            void handleCopyCitationsPlainText(
+                              papers.filter((p) => selectedPaperIds.has(p.id)),
+                              'batch'
+                            )
+                          }
+                          title="Copy selected papers as a plain-text citation list"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {copiedCiteKey === 'batch' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              Cite All
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
                           disabled={batchWorking}
                           onClick={() => handleBatchExport('bib')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
                           .bib
@@ -1568,7 +1591,7 @@ export default function App() {
                           type="button"
                           disabled={batchWorking}
                           onClick={() => handleBatchExport('ris')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
                           .ris
@@ -1604,14 +1627,14 @@ export default function App() {
                     <div className="h-full flex flex-col items-center justify-center p-10 text-center max-w-lg mx-auto">
                       <BookOpen className="w-9 h-9 text-slate-300 mb-3" />
                       <h3 className="font-display text-base font-semibold text-slate-900">
-                        {debouncedQuery || selectedYear || selectedTag || selectedFolder
+                        {debouncedQuery || selectedYear || selectedTag
                           ? 'No matching papers found'
                           : scope === 'favourites'
                             ? 'No pinned favourites yet'
                             : 'Your research library is ready'}
                       </h3>
                       <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        {debouncedQuery || selectedYear || selectedTag || selectedFolder
+                        {debouncedQuery || selectedYear || selectedTag
                           ? 'Try clearing your active search query or sidebar filters.'
                           : scope === 'favourites'
                             ? 'Use the Pin button on any paper in your library to keep it pinned at the top and listed here.'
@@ -1620,7 +1643,6 @@ export default function App() {
                       {!debouncedQuery &&
                         !selectedYear &&
                         !selectedTag &&
-                        !selectedFolder &&
                         scope !== 'favourites' && (
                         <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                           <button

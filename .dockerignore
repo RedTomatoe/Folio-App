@@ -6,3 +6,7 @@ organized-library
 folio-data
 .git
 .env
+.env.*
+!.env.example
+.aistudio
+bun.lock

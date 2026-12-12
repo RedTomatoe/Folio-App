@@ -608,6 +608,15 @@ function setPaperTags(paperId: string, rawTags: string[]): void {
 export function createApiRouter(): Router {
   const router = express.Router();
 
+  router.get('/health', (_req, res) => {
+    try {
+      db.prepare('SELECT 1').get();
+      res.json({ ok: true, status: 'healthy' });
+    } catch {
+      res.status(503).json({ ok: false, status: 'unhealthy' });
+    }
+  });
+
   // ---------------- AUTH ROUTES ----------------
   router.get('/auth/status', (req, res) => {
     const needsAdminSetup = getUserCount() === 0;

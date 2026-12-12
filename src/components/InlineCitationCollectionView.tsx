@@ -10,7 +10,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import { formatAuthorsSummary, formatPaperCitation } from '../lib/citationFormatter.ts';
+import {
+  downloadTextFile,
+  findExportTemplate,
+  formatAuthorsSummary,
+  formatCitationListPlainText,
+  formatPaperCitation,
+} from '../lib/citationFormatter.ts';
 import type { CitationCollection, CitationTemplate } from '../types/folio.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
@@ -53,6 +59,8 @@ export function InlineCitationCollectionView({
     templates[0]?.id || 'builtin-apa'
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deletingCollection, setDeletingCollection] = useState(false);
 
@@ -101,18 +109,43 @@ export function InlineCitationCollectionView({
     }
   }
 
+  const selectedItems = useMemo(
+    () => filteredItems.filter((item) => selectedItemIds.has(item.id)),
+    [filteredItems, selectedItemIds]
+  );
+
+  const exportItems = selectedItems.length > 0 ? selectedItems : filteredItems;
+
+  function toggleItemSelection(itemId: string) {
+    setSelectedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+      } else {
+        next.add(itemId);
+      }
+      return next;
+    });
+  }
+
+  function handleCiteAll() {
+    if (!activeTemplate || exportItems.length === 0) return;
+    const text = formatCitationListPlainText(exportItems, activeTemplate);
+    void navigator.clipboard.writeText(text);
+    setCopiedAll(true);
+    setTimeout(() => setCopiedAll(false), 1800);
+    onNotify(
+      `Copied ${exportItems.length} ${exportItems.length === 1 ? 'citation' : 'citations'} (${activeTemplate.name})`
+    );
+  }
+
   function handleExport(ext: 'bib' | 'ris') {
-    const tpl = templates.find((t) => t.authorStyle === ext);
-    if (!tpl || filteredItems.length === 0) return;
-    const content = filteredItems.map((item) => formatPaperCitation(item, tpl)).join('\n\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
+    if (exportItems.length === 0) return;
+    const tpl = findExportTemplate(templates, ext);
+    const content = formatCitationListPlainText(exportItems, tpl);
     const slug = collection.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    a.download = `${slug || 'citation-collection'}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(`${slug || 'citation-collection'}.${ext}`, content);
+    onNotify(`Exported ${exportItems.length} citation(s) to .${ext}`);
   }
 
   return (
@@ -163,9 +196,23 @@ export function InlineCitationCollectionView({
 
           <button
             type="button"
-            disabled={filteredItems.length === 0}
+            disabled={exportItems.length === 0}
+            onClick={handleCiteAll}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {copiedAll ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedAll
+              ? 'Copied'
+              : selectedItems.length > 0
+                ? `Cite Selected (${selectedItems.length})`
+                : `Cite All (${filteredItems.length})`}
+          </button>
+
+          <button
+            type="button"
+            disabled={exportItems.length === 0}
             onClick={() => handleExport('bib')}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             .bib
@@ -173,9 +220,9 @@ export function InlineCitationCollectionView({
 
           <button
             type="button"
-            disabled={filteredItems.length === 0}
+            disabled={exportItems.length === 0}
             onClick={() => handleExport('ris')}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             .ris
@@ -224,13 +271,27 @@ export function InlineCitationCollectionView({
                 ? formatPaperCitation(item, activeTemplate)
                 : item.title;
               const safeUrl = toSafeHttpUrl(item.landingUrl);
+              const isChecked = selectedItemIds.has(item.id);
               return (
-                <div key={item.id} className="px-6 py-4 space-y-2.5 hover:bg-slate-50/50">
+                <div
+                  key={item.id}
+                  className={`px-6 py-4 space-y-2.5 transition-colors ${
+                    isChecked ? 'bg-blue-50/40' : 'hover:bg-slate-50/50'
+                  }`}
+                >
                   <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold text-slate-900 leading-snug">
-                        {item.title}
-                      </h3>
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        aria-label={`Select ${item.title}`}
+                        onChange={() => toggleItemSelection(item.id)}
+                        className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <h3 className="text-sm font-semibold text-slate-900 leading-snug">
+                          {item.title}
+                        </h3>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
                         <span>{formatAuthorsSummary(item.authors)}</span>
                         {item.year && (
@@ -261,6 +322,7 @@ export function InlineCitationCollectionView({
                         )}
                       </div>
                     </div>
+                  </div>
 
                     <div className="flex items-center gap-2 shrink-0">
                       {item.paperId && (

@@ -22,7 +22,12 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
-import { buildCiteKey, formatPaperCitation } from '../lib/citationFormatter.ts';
+import {
+  buildCiteKey,
+  downloadTextFile,
+  findExportTemplate,
+  formatPaperCitation,
+} from '../lib/citationFormatter.ts';
 import {
   GoogleSignInButton,
   signInWithGoogleDrive,
@@ -463,16 +468,10 @@ export function PaperInspector({
   }
 
   function handleDownloadCitationFile(ext: 'bib' | 'ris') {
-    const tpl = templates.find((t) => t.authorStyle === ext);
-    if (!tpl) return;
+    const tpl = findExportTemplate(templates, ext);
     const content = formatPaperCitation(paper, tpl);
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${buildCiteKey(paper)}.${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(`${buildCiteKey(paper)}.${ext}`, content);
+    onNotify(`Downloaded .${ext} citation`);
   }
 
   async function handleAddPaperToCollection(e: React.FormEvent) {

@@ -213,3 +213,64 @@ export function formatPaperCitation(
     .replace(/,\s*\./g, '.')
     .trim();
 }
+
+const FALLBACK_BIBTEX_TEMPLATE: CitationTemplate = {
+  id: 'builtin-bibtex',
+  name: 'BibTeX',
+  description: 'LaTeX / BibTeX @article entry',
+  formatString:
+    '@article{{citeKey},\n  author = {{authors}},\n  title = {{title}},\n  journal = {{venue}},\n  year = {{year}},\n  volume = {{volume}},\n  number = {{issue}},\n  pages = {{pages}},\n  doi = {{doi}}\n}',
+  etAlThreshold: 50,
+  authorStyle: 'bibtex',
+  isBuiltIn: true,
+  createdAt: '',
+};
+
+const FALLBACK_RIS_TEMPLATE: CitationTemplate = {
+  id: 'builtin-ris',
+  name: 'RIS (Zotero / EndNote)',
+  description: 'Standard RIS reference interchange format',
+  formatString:
+    'TY  - JOUR\n{ris_authors}PY  - {year}\nTI  - {title}\nJO  - {venue}\nVL  - {volume}\nIS  - {issue}\nSP  - {pages}\nDO  - {doi}\nER  -',
+  etAlThreshold: 50,
+  authorStyle: 'ris',
+  isBuiltIn: true,
+  createdAt: '',
+};
+
+export function findExportTemplate(
+  templates: CitationTemplate[],
+  ext: 'bib' | 'ris'
+): CitationTemplate {
+  if (ext === 'bib') {
+    return (
+      templates.find((t) => t.authorStyle === 'bibtex' || t.id === 'builtin-bibtex') ||
+      FALLBACK_BIBTEX_TEMPLATE
+    );
+  }
+  return (
+    templates.find((t) => t.authorStyle === 'ris' || t.id === 'builtin-ris') ||
+    FALLBACK_RIS_TEMPLATE
+  );
+}
+
+export function formatCitationListPlainText(
+  sources: CitationSource[],
+  template: CitationTemplate
+): string {
+  return sources.map((s) => formatPaperCitation(s, template)).join('\n\n');
+}
+
+export function downloadTextFile(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
