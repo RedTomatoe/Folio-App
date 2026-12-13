@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { AtSign, Bell, CheckCheck, Share2, Trash2 } from 'lucide-react';
+import { AtSign, Bell, BookOpen, CheckCheck, Share2, Trash2 } from 'lucide-react';
 import type { NotificationItem } from '../types/folio.ts';
 
 interface NotificationsBoxProps {
@@ -70,7 +70,7 @@ export function NotificationsBox({
             <div>
               <h3 className="text-xs font-semibold text-slate-900">Notifications</h3>
               <p className="text-[11px] text-slate-500">
-                Shared papers &amp; @username comment alerts (batched)
+                Shared papers, Reading Now &amp; @mention alerts (batched)
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -116,6 +116,8 @@ export function NotificationsBox({
                   <div className="mt-0.5 shrink-0">
                     {item.type === 'comment_mention' ? (
                       <AtSign className="w-4 h-4 text-blue-900" />
+                    ) : item.type === 'group_reading_now' ? (
+                      <BookOpen className="w-4 h-4 text-blue-900" />
                     ) : (
                       <Share2 className="w-4 h-4 text-blue-900" />
                     )}

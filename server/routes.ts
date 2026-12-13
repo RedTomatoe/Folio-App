@@ -20,7 +20,27 @@ import {
   verifyPassword,
 } from './auth.ts';
 import { INBOX_DIR, LIBRARY_DIR, resolveInside } from './config.ts';
-import { db, getSettings, updateSettings } from './db.ts';
+import {
+  ALL_MEMBERS_GROUP_ID,
+  ALLOWED_AVATARS,
+  db,
+  getSettings,
+  getUserOrganizationSettings,
+  mapUserRowToPublic,
+  normalizeAvatarId,
+  normalizeFolderStructure,
+  normalizeNamingPattern,
+  type RawUserRow,
+  updateSettings,
+} from './db.ts';
+import {
+  getUserBadgesSummary,
+  listAllBadgeDefinitions,
+  mapBadgeDefinition,
+  recalculateAllUsersBadges,
+  syncUserBadges,
+} from './badges.ts';
+import { getAppVersionInfo } from './version.ts';
 import {
   getUserDriveSettings,
   ingestFromDriveInbox,
@@ -32,23 +52,37 @@ import {
 } from './drive.ts';
 import {
   ingestPdfFile,
+  purgeExpiredBinPapers,
+  renameOwnerLibraryFiles,
   reorganizeLibraryOnDisk,
   scanInboxNow,
   writeSampleAcademicPdfToInbox,
 } from './ingest.ts';
 import { extractMetadataFromPdf } from './metadata.ts';
 import { createOrBatchNotification, getNotificationsForUser } from './notifications.ts';
-import { placeFileInLibrary } from './organizer.ts';
+import { cleanupEmptyParentDirs, placeFileInLibrary } from './organizer.ts';
 import { searchScholarlyPapers } from './scholar.ts';
 import type {
+  AcademicAvatarId,
   Author,
   AuthorCitationStyle,
+  BadgeCategory,
+  BadgeIconKey,
+  BadgeMetric,
+  BadgeTier,
+  BinPaperRecord,
   CitationCollection,
   CitationCollectionItem,
   CitationTemplate,
   CommentMention,
+  FolderStructure,
+  GroupBoard,
+  GroupMemberSummary,
+  GroupMessage,
+  GroupReadingNowPaper,
   HighlightColor,
   HighlightRect,
+  NamingPattern,
   PaperComment,
   PaperDriveLink,
   PaperRatingEntry,
@@ -59,7 +93,9 @@ import type {
   PasswordResetRequestItem,
   PdfHighlight,
   SharePermission,
+  TagItem,
   UserDriveSettings,
+  UserMessage,
   UserPublic,
   UserRole,
 } from '../src/types/folio.ts';
@@ -114,9 +150,16 @@ interface RawPaperRow {
   page_count: number | null;
   extraction_source: 'local' | 'crossref' | 'gemini' | 'manual';
   needs_review: number;
+  deleted_at: string | null;
   added_at: string;
   updated_at: string;
 }
+
+const USER_PUBLIC_COLUMNS = `
+  id, username, display_name, email, role, is_active,
+  avatar_id, default_citation_template_id, default_collection,
+  folder_structure, naming_pattern, created_at
+`;
 
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
@@ -226,7 +269,11 @@ function getPaperRatingsList(paperId: string): PaperRatingEntry[] {
   }));
 }
 
-function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
+function hydratePaper(
+  row: RawPaperRow,
+  user: UserPublic,
+  options?: { bypassAccess?: boolean }
+): PaperRecord {
   const tagRows = db
     .prepare(
       `SELECT t.name
@@ -269,9 +316,10 @@ function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
     display_name: string;
   }>;
 
-  const access = getPaperAccess(user, row.id);
+  const access = options?.bypassAccess
+    ? { canRead: true, canEdit: row.owner_id === user.id, mentionShared: false }
+    : getPaperAccess(user, row.id);
   const isPrivilegedForComments =
-    user.role === 'admin' ||
     row.owner_id === user.id ||
     row.visibility === 'shared_all' ||
     shareRows.some((s) => s.user_id === user.id);
@@ -316,6 +364,10 @@ function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
   const favRow = db
     .prepare('SELECT pinned_at FROM paper_favourites WHERE paper_id = ? AND user_id = ?')
     .get(row.id, user.id) as { pinned_at: string } | undefined;
+
+  const readRow = db
+    .prepare('SELECT read_at FROM paper_reads WHERE paper_id = ? AND user_id = ?')
+    .get(row.id, user.id) as { read_at: string } | undefined;
 
   let authors: Author[] = [];
   try {
@@ -370,6 +422,9 @@ function hydratePaper(row: RawPaperRow, user: UserPublic): PaperRecord {
     myDriveLink,
     isPinned: Boolean(favRow),
     pinnedAt: favRow?.pinned_at ?? null,
+    isRead: Boolean(readRow),
+    readAt: readRow?.read_at ?? null,
+    deletedAt: row.deleted_at ?? null,
     addedAt: row.added_at,
     updatedAt: row.updated_at,
   };
@@ -403,7 +458,7 @@ function parseHighlightRects(raw: string): HighlightRect[] {
 
 function getPaperCommentsForUser(paperId: string, user: UserPublic): PaperComment[] {
   const paper = db
-    .prepare('SELECT owner_id, visibility FROM papers WHERE id = ?')
+    .prepare('SELECT owner_id, visibility FROM papers WHERE id = ? AND deleted_at IS NULL')
     .get(paperId) as { owner_id: string; visibility: PaperVisibility } | undefined;
   if (!paper) return [];
 
@@ -412,7 +467,6 @@ function getPaperCommentsForUser(paperId: string, user: UserPublic): PaperCommen
     .get(paperId, user.id) as { hit: number } | undefined;
 
   const fullAccess =
-    user.role === 'admin' ||
     paper.owner_id === user.id ||
     paper.visibility === 'shared_all' ||
     Boolean(share);
@@ -504,7 +558,7 @@ function getPaperCommentsForUser(paperId: string, user: UserPublic): PaperCommen
 
 function getPaperHighlightsForUser(paperId: string, user: UserPublic): PdfHighlight[] {
   const paper = db
-    .prepare('SELECT owner_id, visibility FROM papers WHERE id = ?')
+    .prepare('SELECT owner_id, visibility FROM papers WHERE id = ? AND deleted_at IS NULL')
     .get(paperId) as { owner_id: string; visibility: PaperVisibility } | undefined;
   if (!paper) return [];
 
@@ -513,7 +567,6 @@ function getPaperHighlightsForUser(paperId: string, user: UserPublic): PdfHighli
     .get(paperId, user.id) as { hit: number } | undefined;
 
   const fullAccess =
-    user.role === 'admin' ||
     paper.owner_id === user.id ||
     paper.visibility === 'shared_all' ||
     Boolean(share);
@@ -611,10 +664,14 @@ export function createApiRouter(): Router {
   router.get('/health', (_req, res) => {
     try {
       db.prepare('SELECT 1').get();
-      res.json({ ok: true, status: 'healthy' });
+      res.json({ ok: true, status: 'healthy', version: getAppVersionInfo().version });
     } catch {
       res.status(503).json({ ok: false, status: 'unhealthy' });
     }
+  });
+
+  router.get('/version', (_req, res) => {
+    res.json(getAppVersionInfo());
   });
 
   // ---------------- AUTH ROUTES ----------------
@@ -677,15 +734,20 @@ export function createApiRouter(): Router {
            VALUES (?, ?, ?, ?, ?, ?, 'admin', 1, ?)`
         ).run(id, cleanUsername, cleanDisplay, cleanEmail, passwordHash, recoveryCodeHash, now);
 
-        const user: UserPublic = {
+        const user: UserPublic = mapUserRowToPublic({
           id,
           username: cleanUsername,
-          displayName: cleanDisplay,
+          display_name: cleanDisplay,
           email: cleanEmail,
           role: 'admin',
-          isActive: true,
-          createdAt: now,
-        };
+          is_active: 1,
+          avatar_id: 'atom',
+          default_citation_template_id: 'builtin-apa',
+          default_collection: 'all',
+          folder_structure: 'flat_author_year_title',
+          naming_pattern: 'author_year_title',
+          created_at: now,
+        });
         return { conflict: false as const, user };
       })();
 
@@ -713,22 +775,11 @@ export function createApiRouter(): Router {
 
     const row = db
       .prepare(
-        `SELECT id, username, display_name, email, password_hash, role, is_active, created_at
+        `SELECT ${USER_PUBLIC_COLUMNS}, password_hash
          FROM users
          WHERE username = ? COLLATE NOCASE OR (email != '' AND email = ? COLLATE NOCASE)`
       )
-      .get(cleanUsername, cleanUsername) as
-      | {
-          id: string;
-          username: string;
-          display_name: string;
-          email: string;
-          password_hash: string;
-          role: UserRole;
-          is_active: number;
-          created_at: string;
-        }
-      | undefined;
+      .get(cleanUsername, cleanUsername) as (RawUserRow & { password_hash: string }) | undefined;
 
     if (!row || !verifyPassword(password, row.password_hash)) {
       res.status(401).json({ error: 'Invalid username or password' });
@@ -741,15 +792,7 @@ export function createApiRouter(): Router {
     }
 
     const token = createSession(row.id);
-    const user: UserPublic = {
-      id: row.id,
-      username: row.username,
-      displayName: row.display_name,
-      email: row.email || '',
-      role: row.role,
-      isActive: Boolean(row.is_active),
-      createdAt: row.created_at,
-    };
+    const user: UserPublic = mapUserRowToPublic(row);
     res.json({ token, user });
   });
 
@@ -763,9 +806,48 @@ export function createApiRouter(): Router {
 
   router.patch('/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
-    const { displayName, email } = req.body as { displayName?: string; email?: string };
+    const {
+      username,
+      displayName,
+      email,
+      avatarId,
+      defaultCitationTemplateId,
+      defaultCollection,
+      folderStructure,
+      namingPattern,
+      reorganizeExisting,
+    } = req.body as {
+      username?: string;
+      displayName?: string;
+      email?: string;
+      avatarId?: AcademicAvatarId;
+      defaultCitationTemplateId?: string;
+      defaultCollection?: string;
+      folderStructure?: FolderStructure;
+      namingPattern?: NamingPattern;
+      reorganizeExisting?: boolean;
+    };
+
+    const nextUsername =
+      username !== undefined ? username.trim().toLowerCase() : user.username;
     const nextDisplay = displayName !== undefined ? displayName.trim() : user.displayName;
     const nextEmail = email !== undefined ? email.trim().toLowerCase() : user.email;
+
+    if (!/^[a-z0-9._-]{3,32}$/.test(nextUsername)) {
+      res.status(400).json({
+        error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, hyphen)',
+      });
+      return;
+    }
+    if (nextUsername !== user.username) {
+      const usernameConflict = db
+        .prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?')
+        .get(nextUsername, user.id);
+      if (usernameConflict) {
+        res.status(409).json({ error: 'That @username is already taken' });
+        return;
+      }
+    }
 
     if (!nextDisplay || nextDisplay.length > 64) {
       res.status(400).json({ error: 'Display name is required (max 64 characters)' });
@@ -785,17 +867,75 @@ export function createApiRouter(): Router {
       }
     }
 
-    db.prepare('UPDATE users SET display_name = ?, email = ? WHERE id = ?').run(
+    let nextAvatarId = user.avatarId;
+    if (avatarId !== undefined) {
+      if (!(ALLOWED_AVATARS as readonly string[]).includes(avatarId)) {
+        res.status(400).json({ error: 'Select one of the provided academic profile pictures' });
+        return;
+      }
+      nextAvatarId = avatarId;
+    }
+
+    let nextCitationTemplateId = user.defaultCitationTemplateId;
+    if (defaultCitationTemplateId !== undefined) {
+      const tpl = db
+        .prepare('SELECT id FROM citation_templates WHERE id = ?')
+        .get(defaultCitationTemplateId);
+      if (!tpl) {
+        res.status(400).json({ error: 'Selected default citation format does not exist' });
+        return;
+      }
+      nextCitationTemplateId = defaultCitationTemplateId;
+    }
+
+    const nextDefaultCollection =
+      defaultCollection !== undefined
+        ? defaultCollection.trim().slice(0, 100) || 'all'
+        : user.defaultCollection;
+
+    const nextFolderStructure =
+      folderStructure !== undefined
+        ? normalizeFolderStructure(folderStructure)
+        : user.folderStructure;
+    const nextNamingPattern =
+      namingPattern !== undefined
+        ? normalizeNamingPattern(namingPattern)
+        : user.namingPattern;
+
+    db.prepare(
+      `UPDATE users
+       SET username = ?, display_name = ?, email = ?, avatar_id = ?,
+           default_citation_template_id = ?, default_collection = ?,
+           folder_structure = ?, naming_pattern = ?
+       WHERE id = ?`
+    ).run(
+      nextUsername,
       nextDisplay,
       nextEmail,
+      nextAvatarId,
+      nextCitationTemplateId,
+      nextDefaultCollection,
+      nextFolderStructure,
+      nextNamingPattern,
       user.id
     );
 
+    let movedCount = 0;
+    if (nextUsername !== user.username) {
+      movedCount += renameOwnerLibraryFiles(user.id, user.username, nextUsername);
+    }
+    if (reorganizeExisting) {
+      movedCount += reorganizeLibraryOnDisk(user.id);
+    }
+
+    const updatedRow = db
+      .prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
+      .get(user.id) as RawUserRow;
+
     res.json({
-      ...user,
-      displayName: nextDisplay,
-      email: nextEmail,
-    } satisfies UserPublic);
+      ...mapUserRowToPublic(updatedRow),
+      ...(reorganizeExisting || nextUsername !== user.username ? { movedCount } : {}),
+    });
   });
 
   router.post('/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -852,21 +992,12 @@ export function createApiRouter(): Router {
 
     const row = db
       .prepare(
-        `SELECT id, username, display_name, email, recovery_code_hash, role, is_active, created_at
+        `SELECT ${USER_PUBLIC_COLUMNS}, recovery_code_hash
          FROM users
          WHERE username = ? COLLATE NOCASE OR (email != '' AND email = ? COLLATE NOCASE)`
       )
       .get(cleanIdentifier, cleanIdentifier) as
-      | {
-          id: string;
-          username: string;
-          display_name: string;
-          email: string;
-          recovery_code_hash: string | null;
-          role: UserRole;
-          is_active: number;
-          created_at: string;
-        }
+      | (RawUserRow & { recovery_code_hash: string | null })
       | undefined;
 
     if (!row) {
@@ -924,15 +1055,7 @@ export function createApiRouter(): Router {
     })();
 
     const token = createSession(row.id);
-    const user: UserPublic = {
-      id: row.id,
-      username: row.username,
-      displayName: row.display_name,
-      email: row.email || '',
-      role: row.role,
-      isActive: Boolean(row.is_active),
-      createdAt: row.created_at,
-    };
+    const user: UserPublic = mapUserRowToPublic(row);
     res.json({ token, user });
   });
 
@@ -982,34 +1105,14 @@ export function createApiRouter(): Router {
   router.get('/users/directory', requireAuth, (_req, res) => {
     const rows = db
       .prepare(
-        `SELECT id, username, display_name, email, role, is_active, created_at
+        `SELECT ${USER_PUBLIC_COLUMNS}
          FROM users
          WHERE is_active = 1
          ORDER BY display_name COLLATE NOCASE ASC`
       )
-      .all() as Array<{
-      id: string;
-      username: string;
-      display_name: string;
-      email: string;
-      role: UserRole;
-      is_active: number;
-      created_at: string;
-    }>;
+      .all() as RawUserRow[];
 
-    res.json(
-      rows.map(
-        (r): UserPublic => ({
-          id: r.id,
-          username: r.username,
-          displayName: r.display_name,
-          email: r.email || '',
-          role: r.role,
-          isActive: Boolean(r.is_active),
-          createdAt: r.created_at,
-        })
-      )
-    );
+    res.json(rows.map((r) => mapUserRowToPublic(r)));
   });
 
   router.get('/users/reset-requests', requireAuth, requireAdmin, (_req, res) => {
@@ -1055,36 +1158,16 @@ export function createApiRouter(): Router {
   router.get('/users', requireAuth, requireAdmin, (_req, res) => {
     const rows = db
       .prepare(
-        `SELECT u.id, u.username, u.display_name, u.email, u.role, u.is_active, u.created_at,
-                (SELECT COUNT(*) FROM papers p WHERE p.owner_id = u.id) AS paper_count
+        `SELECT u.id, u.username, u.display_name, u.email, u.role, u.is_active,
+                u.avatar_id, u.default_citation_template_id, u.default_collection,
+                u.folder_structure, u.naming_pattern, u.created_at,
+                (SELECT COUNT(*) FROM papers p WHERE p.owner_id = u.id AND p.deleted_at IS NULL) AS paper_count
          FROM users u
          ORDER BY u.created_at ASC`
       )
-      .all() as Array<{
-      id: string;
-      username: string;
-      display_name: string;
-      email: string;
-      role: UserRole;
-      is_active: number;
-      created_at: string;
-      paper_count: number;
-    }>;
+      .all() as RawUserRow[];
 
-    res.json(
-      rows.map(
-        (r): UserPublic => ({
-          id: r.id,
-          username: r.username,
-          displayName: r.display_name,
-          email: r.email || '',
-          role: r.role,
-          isActive: Boolean(r.is_active),
-          createdAt: r.created_at,
-          paperCount: r.paper_count,
-        })
-      )
-    );
+    res.json(rows.map((r) => mapUserRowToPublic(r)));
   });
 
   router.post('/users', requireAuth, requireAdmin, (req, res) => {
@@ -1155,16 +1238,21 @@ export function createApiRouter(): Router {
     );
 
     res.status(201).json({
-      user: {
+      user: mapUserRowToPublic({
         id,
         username: cleanUsername,
-        displayName: cleanDisplay,
+        display_name: cleanDisplay,
         email: cleanEmail,
         role: assignedRole,
-        isActive: true,
-        createdAt: now,
-        paperCount: 0,
-      },
+        is_active: 1,
+        avatar_id: 'atom',
+        default_citation_template_id: 'builtin-apa',
+        default_collection: 'all',
+        folder_structure: 'flat_author_year_title',
+        naming_pattern: 'author_year_title',
+        created_at: now,
+        paper_count: 0,
+      }),
       recoveryKey,
     });
   });
@@ -1220,18 +1308,8 @@ export function createApiRouter(): Router {
     };
 
     const existing = db
-      .prepare('SELECT id, username, display_name, email, role, is_active, created_at FROM users WHERE id = ?')
-      .get(id) as
-      | {
-          id: string;
-          username: string;
-          display_name: string;
-          email: string;
-          role: UserRole;
-          is_active: number;
-          created_at: string;
-        }
-      | undefined;
+      .prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
+      .get(id) as RawUserRow | undefined;
 
     if (!existing) {
       res.status(404).json({ error: 'User not found' });
@@ -1288,15 +1366,11 @@ export function createApiRouter(): Router {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
     }
 
-    res.json({
-      id: existing.id,
-      username: existing.username,
-      displayName: nextDisplay,
-      email: nextEmail,
-      role: nextRole,
-      isActive: Boolean(nextActive),
-      createdAt: existing.created_at,
-    });
+    const updated = db
+      .prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
+      .get(id) as RawUserRow;
+
+    res.json(mapUserRowToPublic(updated));
   });
 
   router.delete('/users/:id', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -1305,8 +1379,8 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Cannot delete your own active admin account' });
       return;
     }
-    const existing = db.prepare('SELECT id, role FROM users WHERE id = ?').get(id) as
-      | { id: string; role: UserRole }
+    const existing = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(id) as
+      | { id: string; username: string; role: UserRole }
       | undefined;
     if (!existing) {
       res.status(404).json({ error: 'User not found' });
@@ -1321,8 +1395,9 @@ export function createApiRouter(): Router {
         return;
       }
     }
-    // Reassign deleted user's papers to the acting admin so files on disk aren't orphaned
+    // Reassign deleted user's papers to the acting admin and move into their subfolder
     db.prepare('UPDATE papers SET owner_id = ? WHERE owner_id = ?').run(req.user!.id, id);
+    renameOwnerLibraryFiles(req.user!.id, existing.username, req.user!.username);
     db.prepare('DELETE FROM users WHERE id = ?').run(id);
     res.json({ ok: true });
   });
@@ -1337,23 +1412,29 @@ export function createApiRouter(): Router {
     const folderFilter = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
     const sort = typeof req.query.sort === 'string' ? req.query.sort : 'addedAt';
 
-    const whereClauses: string[] = [];
+    const whereClauses: string[] = ['p.deleted_at IS NULL'];
     const params: unknown[] = [];
 
-    // Access control boundary
-    if (user.role !== 'admin') {
-      whereClauses.push(
-        `(p.owner_id = ?
-          OR p.visibility = 'shared_all'
-          OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
-          OR EXISTS (
-            SELECT 1 FROM comment_mentions cm
-            JOIN comments c ON c.id = cm.comment_id
-            WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
-          ))`
-      );
-      params.push(user.id, user.id, user.id);
-    }
+    // Strict per-user access control boundary (even admins only see their own or shared papers)
+    whereClauses.push(
+      `(p.owner_id = ?
+        OR p.visibility = 'shared_all'
+        OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
+        OR EXISTS (
+          SELECT 1 FROM comment_mentions cm
+          JOIN comments c ON c.id = cm.comment_id
+          WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
+        )
+        OR EXISTS (
+          SELECT 1 FROM groups grp
+          WHERE grp.reading_now_paper_id = p.id
+            AND (
+              grp.is_all_members = 1
+              OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = grp.id AND gm.user_id = ?)
+            )
+        ))`
+    );
+    params.push(user.id, user.id, user.id, user.id);
 
     if (scope === 'mine') {
       whereClauses.push('p.owner_id = ?');
@@ -1363,9 +1444,17 @@ export function createApiRouter(): Router {
         `(p.owner_id != ? AND (
           p.visibility = 'shared_all'
           OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
+          OR EXISTS (
+            SELECT 1 FROM groups grp
+            WHERE grp.reading_now_paper_id = p.id
+              AND (
+                grp.is_all_members = 1
+                OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = grp.id AND gm.user_id = ?)
+              )
+          )
         ))`
       );
-      params.push(user.id, user.id);
+      params.push(user.id, user.id, user.id);
     } else if (scope === 'mentions') {
       whereClauses.push(
         `EXISTS (
@@ -1380,6 +1469,11 @@ export function createApiRouter(): Router {
     } else if (scope === 'favourites') {
       whereClauses.push(
         'EXISTS (SELECT 1 FROM paper_favourites pf_f WHERE pf_f.paper_id = p.id AND pf_f.user_id = ?)'
+      );
+      params.push(user.id);
+    } else if (scope === 'read') {
+      whereClauses.push(
+        'EXISTS (SELECT 1 FROM paper_reads pr_f WHERE pr_f.paper_id = p.id AND pr_f.user_id = ?)'
       );
       params.push(user.id);
     }
@@ -1470,18 +1564,28 @@ export function createApiRouter(): Router {
 
   router.get('/papers/facets', requireAuth, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
-    const accessCondition =
-      user.role === 'admin'
-        ? '1=1'
-        : `(p.owner_id = ?
-            OR p.visibility = 'shared_all'
-            OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
-            OR EXISTS (
-              SELECT 1 FROM comment_mentions cm
-              JOIN comments c ON c.id = cm.comment_id
-              WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
-            ))`;
-    const accessParams = user.role === 'admin' ? [] : [user.id, user.id, user.id];
+    const accessCondition = `(
+      p.deleted_at IS NULL
+      AND (
+        p.owner_id = ?
+        OR p.visibility = 'shared_all'
+        OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
+        OR EXISTS (
+          SELECT 1 FROM comment_mentions cm
+          JOIN comments c ON c.id = cm.comment_id
+          WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
+        )
+        OR EXISTS (
+          SELECT 1 FROM groups grp
+          WHERE grp.reading_now_paper_id = p.id
+            AND (
+              grp.is_all_members = 1
+              OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = grp.id AND gm.user_id = ?)
+            )
+        )
+      )
+    )`;
+    const accessParams = [user.id, user.id, user.id, user.id];
 
     const accessible = db
       .prepare(
@@ -1519,6 +1623,22 @@ export function createApiRouter(): Router {
       ).map((r) => r.paper_id)
     );
 
+    const groupReadingSet = new Set(
+      (
+        db
+          .prepare(
+            `SELECT DISTINCT reading_now_paper_id AS paper_id
+             FROM groups g
+             WHERE g.reading_now_paper_id IS NOT NULL
+               AND (
+                 g.is_all_members = 1
+                 OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?)
+               )`
+          )
+          .all(user.id) as Array<{ paper_id: string }>
+      ).map((r) => r.paper_id)
+    );
+
     const favSet = new Set(
       (
         db
@@ -1527,6 +1647,18 @@ export function createApiRouter(): Router {
       ).map((r) => r.paper_id)
     );
 
+    const readSet = new Set(
+      (
+        db
+          .prepare('SELECT paper_id FROM paper_reads WHERE user_id = ?')
+          .all(user.id) as Array<{ paper_id: string }>
+      ).map((r) => r.paper_id)
+    );
+
+    const binCountRow = db
+      .prepare('SELECT COUNT(*) AS c FROM papers WHERE owner_id = ? AND deleted_at IS NOT NULL')
+      .get(user.id) as { c: number };
+
     const yearCounts = new Map<number, number>();
     const folderCounts = new Map<string, number>();
     let mineCount = 0;
@@ -1534,15 +1666,20 @@ export function createApiRouter(): Router {
     let mentionsCount = 0;
     let reviewCount = 0;
     let favouritesCount = 0;
+    let readCount = 0;
 
     for (const p of accessible) {
       if (p.owner_id === user.id) mineCount++;
-      if (p.owner_id !== user.id && (p.visibility === 'shared_all' || shareSet.has(p.id))) {
+      if (
+        p.owner_id !== user.id &&
+        (p.visibility === 'shared_all' || shareSet.has(p.id) || groupReadingSet.has(p.id))
+      ) {
         sharedCount++;
       }
       if (mentionSet.has(p.id)) mentionsCount++;
       if (p.needs_review) reviewCount++;
       if (favSet.has(p.id)) favouritesCount++;
+      if (readSet.has(p.id)) readCount++;
       if (p.year) {
         yearCounts.set(p.year, (yearCounts.get(p.year) || 0) + 1);
       }
@@ -1554,21 +1691,33 @@ export function createApiRouter(): Router {
     }
 
     const accessibleIds = accessible.map((a) => a.id);
-    const tagMap = new Map<string, number>();
+    const tagList: TagItem[] = [];
     if (accessibleIds.length > 0) {
       const placeholders = accessibleIds.map(() => '?').join(',');
       const tagRows = db
         .prepare(
-          `SELECT t.name, COUNT(*) AS cnt
+          `SELECT t.id, t.name, t.bg_color, t.text_color, COUNT(*) AS cnt
            FROM paper_tags pt
            JOIN tags t ON t.id = pt.tag_id
            WHERE pt.paper_id IN (${placeholders})
            GROUP BY t.id
            ORDER BY t.name COLLATE NOCASE ASC`
         )
-        .all(...accessibleIds) as Array<{ name: string; cnt: number }>;
+        .all(...accessibleIds) as Array<{
+        id: string;
+        name: string;
+        bg_color: string;
+        text_color: string;
+        cnt: number;
+      }>;
       for (const tr of tagRows) {
-        tagMap.set(tr.name, tr.cnt);
+        tagList.push({
+          id: tr.id,
+          name: tr.name,
+          bgColor: tr.bg_color || '#f1f5f9',
+          textColor: tr.text_color || '#334155',
+          count: tr.cnt,
+        });
       }
     }
 
@@ -1576,19 +1725,196 @@ export function createApiRouter(): Router {
       counts: {
         all: accessible.length,
         favourites: favouritesCount,
+        read: readCount,
         mine: mineCount,
         shared: sharedCount,
         mentions: mentionsCount,
         review: reviewCount,
+        bin: binCountRow.c,
       },
       years: Array.from(yearCounts.entries())
         .sort((a, b) => b[0] - a[0])
         .map(([year, count]) => ({ year, count })),
-      tags: Array.from(tagMap.entries()).map(([name, count]) => ({ name, count })),
+      tags: tagList,
       folders: Array.from(folderCounts.entries())
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([name, count]) => ({ name, count })),
     });
+  });
+
+  // ---------------- BIN (30-DAY SOFT DELETE & RESTORE) ----------------
+  router.get('/papers/bin', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    purgeExpiredBinPapers(30);
+
+    const rows = db
+      .prepare(
+        `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+         FROM papers p
+         JOIN users u ON u.id = p.owner_id
+         WHERE p.owner_id = ? AND p.deleted_at IS NOT NULL
+         ORDER BY p.deleted_at DESC`
+      )
+      .all(user.id) as RawPaperRow[];
+
+    const nowMs = Date.now();
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
+    const binRecords: BinPaperRecord[] = rows.map((row) => {
+      const deletedAt = row.deleted_at || new Date().toISOString();
+      const expiresAtMs = new Date(deletedAt).getTime() + thirtyDaysMs;
+      const daysRemaining = Math.max(0, Math.ceil((expiresAtMs - nowMs) / (24 * 60 * 60 * 1000)));
+      return {
+        ...hydratePaper(row, user, { bypassAccess: true }),
+        deletedAt,
+        daysRemaining,
+      };
+    });
+
+    res.json(binRecords);
+  });
+
+  router.delete('/papers/bin', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare('SELECT id, file_path FROM papers WHERE owner_id = ? AND deleted_at IS NOT NULL')
+      .all(user.id) as Array<{ id: string; file_path: string }>;
+
+    const deleteStmt = db.prepare('DELETE FROM papers WHERE id = ? AND owner_id = ?');
+    let deletedCount = 0;
+    for (const r of rows) {
+      try {
+        const absPath = resolveInside(LIBRARY_DIR, r.file_path);
+        if (fs.existsSync(absPath)) {
+          fs.unlinkSync(absPath);
+          cleanupEmptyParentDirs(absPath);
+        }
+      } catch {
+        // Ignore missing file on disk
+      }
+      deleteStmt.run(r.id, user.id);
+      deletedCount++;
+    }
+
+    res.json({ ok: true, deletedCount });
+  });
+
+  router.post('/papers/batch/delete', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { paperIds } = req.body as { paperIds?: string[] };
+    if (!Array.isArray(paperIds) || paperIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one paper' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    ).slice(0, 200);
+
+    const now = new Date().toISOString();
+    const softDeleteStmt = db.prepare(
+      'UPDATE papers SET deleted_at = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL'
+    );
+
+    let deletedCount = 0;
+    let skippedCount = 0;
+    db.transaction(() => {
+      for (const id of cleanIds) {
+        const result = softDeleteStmt.run(now, now, id, user.id);
+        if (result.changes > 0) {
+          deletedCount++;
+        } else {
+          skippedCount++;
+        }
+      }
+    })();
+
+    res.json({ deletedCount, skippedCount });
+  });
+
+  router.post('/papers/batch/restore', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { paperIds } = req.body as { paperIds?: string[] };
+    if (!Array.isArray(paperIds) || paperIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one paper' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    ).slice(0, 200);
+
+    const now = new Date().toISOString();
+    const selectBin = db.prepare(
+      'SELECT id, file_hash FROM papers WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL'
+    );
+    const checkConflict = db.prepare(
+      'SELECT id FROM papers WHERE owner_id = ? AND file_hash = ? AND deleted_at IS NULL AND id != ?'
+    );
+    const restoreStmt = db.prepare(
+      'UPDATE papers SET deleted_at = NULL, updated_at = ? WHERE id = ? AND owner_id = ?'
+    );
+
+    let restoredCount = 0;
+    let skippedConflict = 0;
+    db.transaction(() => {
+      for (const id of cleanIds) {
+        const row = selectBin.get(id, user.id) as { id: string; file_hash: string } | undefined;
+        if (!row) continue;
+        const dup = checkConflict.get(user.id, row.file_hash, id);
+        if (dup) {
+          skippedConflict++;
+          continue;
+        }
+        restoreStmt.run(now, id, user.id);
+        restoredCount++;
+      }
+    })();
+
+    res.json({ restoredCount, skippedConflict });
+  });
+
+  router.post('/papers/:id/restore', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const paperId = String(req.params.id);
+    const existing = db
+      .prepare('SELECT id, owner_id, file_hash, deleted_at FROM papers WHERE id = ?')
+      .get(paperId) as
+      | { id: string; owner_id: string; file_hash: string; deleted_at: string | null }
+      | undefined;
+
+    if (!existing || existing.owner_id !== user.id) {
+      res.status(404).json({ error: 'Paper not found in your Bin' });
+      return;
+    }
+    if (!existing.deleted_at) {
+      res.status(400).json({ error: 'Paper is not in the Bin' });
+      return;
+    }
+
+    const activeConflict = db
+      .prepare(
+        'SELECT id, title FROM papers WHERE owner_id = ? AND file_hash = ? AND deleted_at IS NULL AND id != ?'
+      )
+      .get(user.id, existing.file_hash, paperId) as { id: string; title: string } | undefined;
+    if (activeConflict) {
+      res.status(409).json({
+        error: `Cannot restore: "${activeConflict.title}" (same PDF) already exists in your library`,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE papers SET deleted_at = NULL, updated_at = ? WHERE id = ?').run(now, paperId);
+
+    const updated = db
+      .prepare(
+        `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+         FROM papers p
+         JOIN users u ON u.id = p.owner_id
+         WHERE p.id = ?`
+      )
+      .get(paperId) as RawPaperRow;
+
+    res.json({ paper: hydratePaper(updated, user) });
   });
 
   router.get('/papers/:id', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1806,6 +2132,89 @@ export function createApiRouter(): Router {
     res.json({ isPinned: false, pinnedAt: null });
   });
 
+  // ---------------- MARK PAPERS AS READ & BADGE PROGRESS ----------------
+  router.put('/papers/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const paperId = String(req.params.id);
+    const access = getPaperAccess(user, paperId);
+    if (!access.canRead) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+
+    const bodyYear = Number((req.body as { year?: number } | undefined)?.year);
+    const currentYear = new Date().getFullYear();
+    const readYear =
+      Number.isInteger(bodyYear) && bodyYear >= 1990 && bodyYear <= currentYear + 1
+        ? bodyYear
+        : currentYear;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO paper_reads (paper_id, user_id, read_at, read_year)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(paper_id, user_id) DO UPDATE SET read_at = excluded.read_at, read_year = excluded.read_year`
+    ).run(paperId, user.id, now, readYear);
+
+    const newlyEarnedBadges = syncUserBadges(user.id);
+    res.json({ isRead: true, readAt: now, readYear, newlyEarnedBadges });
+  });
+
+  router.delete('/papers/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const paperId = String(req.params.id);
+    const access = getPaperAccess(user, paperId);
+    if (!access.canRead) {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+
+    db.prepare('DELETE FROM paper_reads WHERE paper_id = ? AND user_id = ?').run(
+      paperId,
+      user.id
+    );
+    syncUserBadges(user.id);
+    res.json({ isRead: false, readAt: null });
+  });
+
+  router.post('/papers/batch/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { paperIds, read } = req.body as { paperIds?: string[]; read?: boolean };
+    if (!Array.isArray(paperIds) || paperIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one paper' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
+    ).slice(0, 200);
+    const shouldRead = read !== false;
+    const now = new Date().toISOString();
+    const readYear = new Date().getFullYear();
+
+    const insertRead = db.prepare(
+      `INSERT INTO paper_reads (paper_id, user_id, read_at, read_year)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(paper_id, user_id) DO UPDATE SET read_at = excluded.read_at, read_year = excluded.read_year`
+    );
+    const deleteRead = db.prepare('DELETE FROM paper_reads WHERE paper_id = ? AND user_id = ?');
+
+    let updatedCount = 0;
+    db.transaction(() => {
+      for (const id of cleanIds) {
+        if (!getPaperAccess(user, id).canRead) continue;
+        if (shouldRead) {
+          insertRead.run(id, user.id, now, readYear);
+        } else {
+          deleteRead.run(id, user.id);
+        }
+        updatedCount++;
+      }
+    })();
+
+    const newlyEarnedBadges = syncUserBadges(user.id);
+    res.json({ updatedCount, isRead: shouldRead, newlyEarnedBadges });
+  });
+
   router.get('/papers/:id/pdf', requireAuth, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     const paperId = String(req.params.id);
@@ -1847,7 +2256,12 @@ export function createApiRouter(): Router {
     }
 
     const existing = db
-      .prepare('SELECT * FROM papers WHERE id = ?')
+      .prepare(
+        `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+         FROM papers p
+         JOIN users u ON u.id = p.owner_id
+         WHERE p.id = ? AND p.deleted_at IS NULL`
+      )
       .get(paperId) as RawPaperRow | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Paper not found' });
@@ -1888,7 +2302,7 @@ export function createApiRouter(): Router {
     const nextDoi = body.doi !== undefined ? body.doi.trim() : existing.doi;
     const nextAbstract = body.abstract !== undefined ? body.abstract.trim() : existing.abstract;
 
-    const canChangeVisibility = user.role === 'admin' || existing.owner_id === user.id;
+    const canChangeVisibility = existing.owner_id === user.id;
     const nextVisibility: PaperVisibility =
       canChangeVisibility &&
       (body.visibility === 'private' ||
@@ -1907,15 +2321,16 @@ export function createApiRouter(): Router {
           : 0;
 
     let nextFilePath = existing.file_path;
-    const settings = getSettings();
+    const ownerSettings = getUserOrganizationSettings(existing.owner_id);
     try {
       const currentAbs = resolveInside(LIBRARY_DIR, existing.file_path);
       if (fs.existsSync(currentAbs)) {
         nextFilePath = placeFileInLibrary(
           currentAbs,
           { authors: nextAuthors, year: nextYear, title: nextTitle },
-          settings,
-          existing.file_path
+          ownerSettings,
+          existing.file_path,
+          existing.owner_username
         );
       }
     } catch {
@@ -1993,7 +2408,14 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const existing = db.prepare('SELECT * FROM papers WHERE id = ?').get(paperId) as RawPaperRow | undefined;
+    const existing = db
+      .prepare(
+        `SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+         FROM papers p
+         JOIN users u ON u.id = p.owner_id
+         WHERE p.id = ? AND p.deleted_at IS NULL`
+      )
+      .get(paperId) as RawPaperRow | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Paper not found' });
       return;
@@ -2001,6 +2423,7 @@ export function createApiRouter(): Router {
 
     const mode = req.body?.mode === 'gemini' ? 'gemini' : 'primary';
     const settings = getSettings();
+    const ownerSettings = getUserOrganizationSettings(existing.owner_id);
 
     if (mode === 'gemini' && !settings.geminiConfigured) {
       res.status(400).json({ error: 'GEMINI_API_KEY is not configured on the server' });
@@ -2021,7 +2444,13 @@ export function createApiRouter(): Router {
         mode
       );
 
-      const nextFilePath = placeFileInLibrary(currentAbs, extracted, settings, existing.file_path);
+      const nextFilePath = placeFileInLibrary(
+        currentAbs,
+        extracted,
+        ownerSettings,
+        existing.file_path,
+        existing.owner_username
+      );
       const now = new Date().toISOString();
 
       db.prepare(
@@ -2069,27 +2498,43 @@ export function createApiRouter(): Router {
   router.delete('/papers/:id', requireAuth, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
     const paperId = String(req.params.id);
+    const permanent = req.query.permanent === 'true';
     const existing = db
-      .prepare('SELECT id, owner_id, file_path FROM papers WHERE id = ?')
-      .get(paperId) as { id: string; owner_id: string; file_path: string } | undefined;
+      .prepare('SELECT id, owner_id, file_path, deleted_at FROM papers WHERE id = ?')
+      .get(paperId) as
+      | { id: string; owner_id: string; file_path: string; deleted_at: string | null }
+      | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Paper not found' });
       return;
     }
-    if (user.role !== 'admin' && existing.owner_id !== user.id) {
-      res.status(403).json({ error: 'Only the owner or an administrator can delete this paper' });
+    if (existing.owner_id !== user.id) {
+      res.status(403).json({ error: 'Only the owner can delete this paper' });
       return;
     }
-    try {
-      const absPath = resolveInside(LIBRARY_DIR, existing.file_path);
-      if (fs.existsSync(absPath)) {
-        fs.unlinkSync(absPath);
+
+    if (permanent || existing.deleted_at !== null) {
+      try {
+        const absPath = resolveInside(LIBRARY_DIR, existing.file_path);
+        if (fs.existsSync(absPath)) {
+          fs.unlinkSync(absPath);
+          cleanupEmptyParentDirs(absPath);
+        }
+      } catch {
+        // Ignore missing file on disk
       }
-    } catch {
-      // Ignore missing file on disk
+      db.prepare('DELETE FROM papers WHERE id = ?').run(paperId);
+      res.json({ ok: true, permanent: true });
+      return;
     }
-    db.prepare('DELETE FROM papers WHERE id = ?').run(paperId);
-    res.json({ ok: true });
+
+    const now = new Date().toISOString();
+    db.prepare('UPDATE papers SET deleted_at = ?, updated_at = ? WHERE id = ?').run(
+      now,
+      now,
+      paperId
+    );
+    res.json({ ok: true, binned: true, deletedAt: now });
   });
 
   router.put('/papers/:id/tags', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2113,7 +2558,7 @@ export function createApiRouter(): Router {
     const user = req.user!;
     const paperId = String(req.params.id);
     const existing = db
-      .prepare('SELECT id, owner_id, title, visibility FROM papers WHERE id = ?')
+      .prepare('SELECT id, owner_id, title, visibility FROM papers WHERE id = ? AND deleted_at IS NULL')
       .get(paperId) as
       | { id: string; owner_id: string; title: string; visibility: PaperVisibility }
       | undefined;
@@ -2121,8 +2566,8 @@ export function createApiRouter(): Router {
       res.status(404).json({ error: 'Paper not found' });
       return;
     }
-    if (user.role !== 'admin' && existing.owner_id !== user.id) {
-      res.status(403).json({ error: 'Only the owner or an administrator can manage sharing' });
+    if (existing.owner_id !== user.id) {
+      res.status(403).json({ error: 'Only the owner can manage sharing' });
       return;
     }
 
@@ -2294,7 +2739,7 @@ export function createApiRouter(): Router {
       res.status(404).json({ error: 'Highlight not found' });
       return;
     }
-    if (user.role !== 'admin' && row.user_id !== user.id && row.owner_id !== user.id) {
+    if (row.user_id !== user.id && row.owner_id !== user.id) {
       res.status(403).json({ error: 'Permission denied' });
       return;
     }
@@ -2484,7 +2929,7 @@ export function createApiRouter(): Router {
       res.status(404).json({ error: 'Comment not found' });
       return;
     }
-    if (user.role !== 'admin' && row.author_id !== user.id && row.owner_id !== user.id) {
+    if (row.author_id !== user.id && row.owner_id !== user.id) {
       res.status(403).json({ error: 'Permission denied' });
       return;
     }
@@ -2853,7 +3298,7 @@ export function createApiRouter(): Router {
     const { overwriteConfirmed } = req.body as { overwriteConfirmed?: boolean };
 
     const paperRows = db
-      .prepare('SELECT id, title FROM papers ORDER BY added_at DESC LIMIT 100')
+      .prepare('SELECT id, title FROM papers WHERE deleted_at IS NULL ORDER BY added_at DESC LIMIT 100')
       .all() as Array<{ id: string; title: string }>;
 
     const accessiblePapers = paperRows.filter((p) => getPaperAccess(user, p.id).canRead);
@@ -3388,6 +3833,1284 @@ export function createApiRouter(): Router {
         error: err instanceof Error ? err.message : 'Scholarly search temporarily unavailable',
       });
     }
+  });
+
+  // ---------------- TAG MANAGEMENT ----------------
+  router.get('/tags', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT t.id, t.name, t.bg_color, t.text_color,
+                COUNT(DISTINCT CASE
+                  WHEN p.id IS NOT NULL AND p.deleted_at IS NULL AND (
+                    p.owner_id = ?
+                    OR p.visibility = 'shared_all'
+                    OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
+                    OR EXISTS (
+                      SELECT 1 FROM comment_mentions cm
+                      JOIN comments c ON c.id = cm.comment_id
+                      WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
+                    )
+                  ) THEN p.id
+                  ELSE NULL
+                END) AS cnt
+         FROM tags t
+         LEFT JOIN paper_tags pt ON pt.tag_id = t.id
+         LEFT JOIN papers p ON p.id = pt.paper_id
+         GROUP BY t.id
+         HAVING cnt > 0
+         ORDER BY t.name COLLATE NOCASE ASC`
+      )
+      .all(user.id, user.id, user.id) as Array<{
+      id: string;
+      name: string;
+      bg_color: string;
+      text_color: string;
+      cnt: number;
+    }>;
+
+    res.json(
+      rows.map(
+        (r): TagItem => ({
+          id: r.id,
+          name: r.name,
+          bgColor: r.bg_color || '#f1f5f9',
+          textColor: r.text_color || '#334155',
+          count: r.cnt,
+        })
+      )
+    );
+  });
+
+  router.patch('/tags/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const tagId = String(req.params.id);
+    const existing = db
+      .prepare('SELECT id, name, bg_color, text_color FROM tags WHERE id = ?')
+      .get(tagId) as
+      | { id: string; name: string; bg_color: string; text_color: string }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Tag not found' });
+      return;
+    }
+
+    // Require user to have access to at least one active paper using this tag
+    const hasAccess = db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM paper_tags pt
+         JOIN papers p ON p.id = pt.paper_id
+         WHERE pt.tag_id = ?
+           AND p.deleted_at IS NULL
+           AND (
+             p.owner_id = ?
+             OR p.visibility = 'shared_all'
+             OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
+             OR EXISTS (
+               SELECT 1 FROM comment_mentions cm
+               JOIN comments c ON c.id = cm.comment_id
+               WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
+             )
+           )
+         LIMIT 1`
+      )
+      .get(tagId, user.id, user.id, user.id);
+
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Permission denied for this tag' });
+      return;
+    }
+
+    const { name, bgColor, textColor } = req.body as {
+      name?: string;
+      bgColor?: string;
+      textColor?: string;
+    };
+
+    const hexRegex = /^#[0-9a-fA-F]{6}$/;
+    const nextName = name !== undefined ? name.trim() : existing.name;
+    if (!nextName || nextName.length > 48) {
+      res.status(400).json({ error: 'Tag name must be 1–48 characters' });
+      return;
+    }
+    if (nextName.toLowerCase() !== existing.name.toLowerCase()) {
+      const conflict = db
+        .prepare('SELECT id FROM tags WHERE name = ? COLLATE NOCASE AND id != ?')
+        .get(nextName, tagId);
+      if (conflict) {
+        res.status(409).json({ error: 'Another tag already uses that name' });
+        return;
+      }
+    }
+
+    const nextBg = bgColor !== undefined ? bgColor.trim() : existing.bg_color;
+    const nextText = textColor !== undefined ? textColor.trim() : existing.text_color;
+    if (!hexRegex.test(nextBg) || !hexRegex.test(nextText)) {
+      res.status(400).json({ error: 'Label and text colours must be valid 6-digit hex colours' });
+      return;
+    }
+
+    db.prepare('UPDATE tags SET name = ?, bg_color = ?, text_color = ? WHERE id = ?').run(
+      nextName,
+      nextBg,
+      nextText,
+      tagId
+    );
+
+    res.json({
+      id: tagId,
+      name: nextName,
+      bgColor: nextBg,
+      textColor: nextText,
+    } satisfies TagItem);
+  });
+
+  // ---------------- MESSAGING BOARD ----------------
+  router.get('/messages', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT m.id, m.thread_id, m.sender_id,
+                su.username AS sender_username, su.display_name AS sender_display_name, su.avatar_id AS sender_avatar_id,
+                m.recipient_id,
+                ru.username AS recipient_username, ru.display_name AS recipient_display_name, ru.avatar_id AS recipient_avatar_id,
+                m.subject, m.body, m.is_read, m.created_at, m.read_at
+         FROM messages m
+         JOIN users su ON su.id = m.sender_id
+         JOIN users ru ON ru.id = m.recipient_id
+         WHERE (m.recipient_id = ? AND m.deleted_by_recipient = 0)
+            OR (m.sender_id = ? AND m.deleted_by_sender = 0)
+         ORDER BY m.created_at DESC
+         LIMIT 250`
+      )
+      .all(user.id, user.id) as Array<{
+      id: string;
+      thread_id: string;
+      sender_id: string;
+      sender_username: string;
+      sender_display_name: string;
+      sender_avatar_id: string;
+      recipient_id: string;
+      recipient_username: string;
+      recipient_display_name: string;
+      recipient_avatar_id: string;
+      subject: string;
+      body: string;
+      is_read: number;
+      created_at: string;
+      read_at: string | null;
+    }>;
+
+    const unreadRow = db
+      .prepare(
+        `SELECT COUNT(*) AS c
+         FROM messages
+         WHERE recipient_id = ? AND deleted_by_recipient = 0 AND is_read = 0`
+      )
+      .get(user.id) as { c: number };
+
+    const messages: UserMessage[] = rows.map((r) => ({
+      id: r.id,
+      threadId: r.thread_id,
+      senderId: r.sender_id,
+      senderUsername: r.sender_username,
+      senderDisplayName: r.sender_display_name,
+      senderAvatarId: r.sender_avatar_id as AcademicAvatarId,
+      recipientId: r.recipient_id,
+      recipientUsername: r.recipient_username,
+      recipientDisplayName: r.recipient_display_name,
+      recipientAvatarId: r.recipient_avatar_id as AcademicAvatarId,
+      subject: r.subject,
+      body: r.body,
+      isRead: Boolean(r.is_read),
+      createdAt: r.created_at,
+      readAt: r.read_at,
+    }));
+
+    res.json({ messages, unreadCount: unreadRow.c });
+  });
+
+  router.post('/messages', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const { recipients, subject, body } = req.body as {
+      recipients?: string[];
+      subject?: string;
+      body?: string;
+    };
+
+    const cleanBody = (body || '').trim();
+    const cleanSubject = (subject || '').trim().slice(0, 160);
+
+    if (!Array.isArray(recipients) || recipients.length === 0) {
+      res.status(400).json({ error: 'Specify at least one recipient @username' });
+      return;
+    }
+    if (!cleanBody || cleanBody.length > 4000) {
+      res.status(400).json({ error: 'Message body is required (max 4,000 characters)' });
+      return;
+    }
+
+    const handles = Array.from(
+      new Set(
+        recipients
+          .map((r) => (typeof r === 'string' ? r.replace(/^@/, '').trim().toLowerCase() : ''))
+          .filter(Boolean)
+      )
+    ).slice(0, 25);
+
+    if (handles.length === 0) {
+      res.status(400).json({ error: 'Specify at least one valid @username' });
+      return;
+    }
+
+    const findUserStmt = db.prepare(
+      'SELECT id, username, display_name, avatar_id FROM users WHERE username = ? COLLATE NOCASE AND is_active = 1'
+    );
+    const resolvedRecipients: Array<{
+      id: string;
+      username: string;
+      display_name: string;
+      avatar_id: string;
+    }> = [];
+    const unknownHandles: string[] = [];
+
+    for (const handle of handles) {
+      const target = findUserStmt.get(handle) as
+        | { id: string; username: string; display_name: string; avatar_id: string }
+        | undefined;
+      if (!target) {
+        unknownHandles.push(`@${handle}`);
+      } else {
+        resolvedRecipients.push(target);
+      }
+    }
+
+    if (unknownHandles.length > 0) {
+      res.status(400).json({
+        error: `Unknown or inactive user(s): ${unknownHandles.join(', ')}`,
+      });
+      return;
+    }
+
+    const threadId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const insertMsg = db.prepare(
+      `INSERT INTO messages (
+         id, thread_id, sender_id, recipient_id, subject, body,
+         is_read, deleted_by_sender, deleted_by_recipient, created_at, read_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, NULL)`
+    );
+
+    const sent: UserMessage[] = [];
+    db.transaction(() => {
+      for (const recipient of resolvedRecipients) {
+        const msgId = crypto.randomUUID();
+        insertMsg.run(msgId, threadId, user.id, recipient.id, cleanSubject, cleanBody, now);
+        sent.push({
+          id: msgId,
+          threadId,
+          senderId: user.id,
+          senderUsername: user.username,
+          senderDisplayName: user.displayName,
+          senderAvatarId: user.avatarId,
+          recipientId: recipient.id,
+          recipientUsername: recipient.username,
+          recipientDisplayName: recipient.display_name,
+          recipientAvatarId: recipient.avatar_id as AcademicAvatarId,
+          subject: cleanSubject,
+          body: cleanBody,
+          isRead: false,
+          createdAt: now,
+          readAt: null,
+        });
+      }
+    })();
+
+    res.status(201).json({ sent });
+  });
+
+  router.patch('/messages/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const msgId = String(req.params.id);
+    const { isRead } = req.body as { isRead?: boolean };
+    const nextRead = isRead !== false;
+    const now = new Date().toISOString();
+
+    const row = db
+      .prepare('SELECT id, recipient_id, deleted_by_recipient FROM messages WHERE id = ?')
+      .get(msgId) as
+      | { id: string; recipient_id: string; deleted_by_recipient: number }
+      | undefined;
+
+    if (!row || row.deleted_by_recipient || row.recipient_id !== user.id) {
+      res.status(404).json({ error: 'Received message not found' });
+      return;
+    }
+
+    db.prepare('UPDATE messages SET is_read = ?, read_at = ? WHERE id = ?').run(
+      nextRead ? 1 : 0,
+      nextRead ? now : null,
+      msgId
+    );
+
+    res.json({ ok: true, id: msgId, isRead: nextRead, readAt: nextRead ? now : null });
+  });
+
+  router.delete('/messages/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const msgId = String(req.params.id);
+    const box = req.query.box === 'sent' ? 'sent' : req.query.box === 'inbox' ? 'inbox' : 'auto';
+
+    const row = db
+      .prepare(
+        `SELECT id, sender_id, recipient_id, deleted_by_sender, deleted_by_recipient
+         FROM messages
+         WHERE id = ?`
+      )
+      .get(msgId) as
+      | {
+          id: string;
+          sender_id: string;
+          recipient_id: string;
+          deleted_by_sender: number;
+          deleted_by_recipient: number;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Message not found' });
+      return;
+    }
+
+    const isSender = row.sender_id === user.id;
+    const isRecipient = row.recipient_id === user.id;
+    if (!isSender && !isRecipient) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+
+    let nextDeletedSender = row.deleted_by_sender;
+    let nextDeletedRecipient = row.deleted_by_recipient;
+
+    if (box === 'sent' && isSender) {
+      nextDeletedSender = 1;
+    } else if (box === 'inbox' && isRecipient) {
+      nextDeletedRecipient = 1;
+    } else {
+      if (isSender) nextDeletedSender = 1;
+      if (isRecipient) nextDeletedRecipient = 1;
+    }
+
+    if (nextDeletedSender === 1 && nextDeletedRecipient === 1) {
+      db.prepare('DELETE FROM messages WHERE id = ?').run(msgId);
+    } else {
+      db.prepare(
+        'UPDATE messages SET deleted_by_sender = ?, deleted_by_recipient = ? WHERE id = ?'
+      ).run(nextDeletedSender, nextDeletedRecipient, msgId);
+    }
+
+    res.json({ ok: true });
+  });
+
+  // ---------------- GROUP MESSAGE BOARDS & READING NOW ----------------
+  interface RawGroupRow {
+    id: string;
+    name: string;
+    description: string;
+    is_all_members: number;
+    created_by_user_id: string | null;
+    reading_now_paper_id: string | null;
+    reading_now_note: string;
+    reading_now_set_by_user_id: string | null;
+    reading_now_set_at: string | null;
+    created_at: string;
+    updated_at: string;
+  }
+
+  function getGroupMembership(
+    userId: string,
+    groupId: string
+  ): { group: RawGroupRow; allowed: boolean; isGroupAdmin: boolean } | null {
+    const group = db
+      .prepare('SELECT * FROM groups WHERE id = ?')
+      .get(groupId) as RawGroupRow | undefined;
+    if (!group) return null;
+    if (group.is_all_members === 1) {
+      return { group, allowed: true, isGroupAdmin: false };
+    }
+    const member = db
+      .prepare('SELECT role FROM group_members WHERE group_id = ? AND user_id = ?')
+      .get(groupId, userId) as { role: 'admin' | 'member' } | undefined;
+    if (!member) {
+      return { group, allowed: false, isGroupAdmin: false };
+    }
+    return {
+      group,
+      allowed: true,
+      isGroupAdmin: member.role === 'admin' || group.created_by_user_id === userId,
+    };
+  }
+
+  function hydrateGroupBoard(group: RawGroupRow, currentUser: UserPublic): GroupBoard {
+    const members: GroupMemberSummary[] =
+      group.is_all_members === 1
+        ? (
+            db
+              .prepare(
+                `SELECT id AS user_id, username, display_name, avatar_id, role, created_at AS added_at
+                 FROM users
+                 WHERE is_active = 1
+                 ORDER BY display_name COLLATE NOCASE ASC`
+              )
+              .all() as Array<{
+              user_id: string;
+              username: string;
+              display_name: string;
+              avatar_id: string;
+              role: 'admin' | 'member';
+              added_at: string;
+            }>
+          ).map((r) => ({
+            userId: r.user_id,
+            username: r.username,
+            displayName: r.display_name,
+            avatarId: normalizeAvatarId(r.avatar_id),
+            role: r.role,
+            addedAt: r.added_at,
+          }))
+        : (
+            db
+              .prepare(
+                `SELECT gm.user_id, u.username, u.display_name, u.avatar_id, gm.role, gm.added_at
+                 FROM group_members gm
+                 JOIN users u ON u.id = gm.user_id
+                 WHERE gm.group_id = ? AND u.is_active = 1
+                 ORDER BY gm.role ASC, u.display_name COLLATE NOCASE ASC`
+              )
+              .all(group.id) as Array<{
+              user_id: string;
+              username: string;
+              display_name: string;
+              avatar_id: string;
+              role: 'admin' | 'member';
+              added_at: string;
+            }>
+          ).map((r) => ({
+            userId: r.user_id,
+            username: r.username,
+            displayName: r.display_name,
+            avatarId: normalizeAvatarId(r.avatar_id),
+            role: r.role,
+            addedAt: r.added_at,
+          }));
+
+    let readingNow: GroupReadingNowPaper | null = null;
+    if (group.reading_now_paper_id) {
+      const pRow = db
+        .prepare(
+          `SELECT p.id, p.title, p.authors_json, p.year, p.venue, p.deleted_at,
+                  COALESCE(sb.username, 'admin') AS set_by_username,
+                  COALESCE(sb.display_name, 'Administrator') AS set_by_display_name
+           FROM papers p
+           LEFT JOIN users sb ON sb.id = ?
+           WHERE p.id = ?`
+        )
+        .get(group.reading_now_set_by_user_id, group.reading_now_paper_id) as
+        | {
+            id: string;
+            title: string;
+            authors_json: string;
+            year: number | null;
+            venue: string;
+            deleted_at: string | null;
+            set_by_username: string;
+            set_by_display_name: string;
+          }
+        | undefined;
+
+      if (pRow && pRow.deleted_at === null) {
+        let authors: Author[] = [];
+        try {
+          authors = JSON.parse(pRow.authors_json || '[]') as Author[];
+        } catch {
+          authors = [];
+        }
+        const readRow = db
+          .prepare('SELECT 1 AS hit FROM paper_reads WHERE paper_id = ? AND user_id = ?')
+          .get(pRow.id, currentUser.id) as { hit: number } | undefined;
+
+        readingNow = {
+          id: pRow.id,
+          title: pRow.title,
+          authors,
+          year: pRow.year,
+          venue: pRow.venue || '',
+          note: group.reading_now_note || '',
+          setByUsername: pRow.set_by_username,
+          setByDisplayName: pRow.set_by_display_name,
+          setAt: group.reading_now_set_at || group.updated_at,
+          isRead: Boolean(readRow),
+        };
+      }
+    }
+
+    const statsRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at
+         FROM group_messages
+         WHERE group_id = ?`
+      )
+      .get(group.id) as { cnt: number; last_at: string | null };
+
+    const lastReadRow = db
+      .prepare('SELECT last_read_at FROM group_reads WHERE group_id = ? AND user_id = ?')
+      .get(group.id, currentUser.id) as { last_read_at: string } | undefined;
+
+    const unreadRow = lastReadRow
+      ? (db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM group_messages
+             WHERE group_id = ? AND author_id != ? AND created_at > ?`
+          )
+          .get(group.id, currentUser.id, lastReadRow.last_read_at) as { c: number })
+      : (db
+          .prepare('SELECT COUNT(*) AS c FROM group_messages WHERE group_id = ? AND author_id != ?')
+          .get(group.id, currentUser.id) as { c: number });
+
+    return {
+      id: group.id,
+      name: group.name,
+      description: group.description || '',
+      isAllMembers: Boolean(group.is_all_members),
+      createdByUserId: group.created_by_user_id,
+      members,
+      memberCount: members.length,
+      readingNow,
+      messageCount: statsRow.cnt,
+      lastMessageAt: statsRow.last_at,
+      unreadCount: unreadRow.c,
+      createdAt: group.created_at,
+      updatedAt: group.updated_at,
+    };
+  }
+
+  function listGroupMessages(groupId: string): GroupMessage[] {
+    const rows = db
+      .prepare(
+        `SELECT gm.id, gm.group_id, gm.author_id, gm.body, gm.is_announcement, gm.created_at,
+                u.username AS author_username, u.display_name AS author_display_name,
+                u.avatar_id AS author_avatar_id, u.role AS author_role
+         FROM group_messages gm
+         JOIN users u ON u.id = gm.author_id
+         WHERE gm.group_id = ?
+         ORDER BY gm.created_at ASC
+         LIMIT 250`
+      )
+      .all(groupId) as Array<{
+      id: string;
+      group_id: string;
+      author_id: string;
+      body: string;
+      is_announcement: number;
+      created_at: string;
+      author_username: string;
+      author_display_name: string;
+      author_avatar_id: string;
+      author_role: UserRole;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      groupId: r.group_id,
+      authorId: r.author_id,
+      authorUsername: r.author_username,
+      authorDisplayName: r.author_display_name,
+      authorAvatarId: normalizeAvatarId(r.author_avatar_id),
+      authorRole: r.author_role,
+      body: r.body,
+      isAnnouncement: Boolean(r.is_announcement),
+      createdAt: r.created_at,
+    }));
+  }
+
+  router.get('/groups', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT * FROM groups g
+         WHERE g.is_all_members = 1
+            OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?)
+         ORDER BY g.is_all_members DESC, g.updated_at DESC, g.created_at ASC`
+      )
+      .all(user.id) as RawGroupRow[];
+
+    res.json(rows.map((g) => hydrateGroupBoard(g, user)));
+  });
+
+  router.post('/groups', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const {
+      name,
+      description,
+      memberIds,
+      memberUsernames,
+      readingNowPaperId,
+      readingNowNote,
+    } = req.body as {
+      name?: string;
+      description?: string;
+      memberIds?: string[];
+      memberUsernames?: string[];
+      readingNowPaperId?: string | null;
+      readingNowNote?: string;
+    };
+
+    const cleanName = (name || '').trim().slice(0, 80);
+    const cleanDesc = (description || '').trim().slice(0, 240);
+    if (!cleanName) {
+      res.status(400).json({ error: 'Group name is required' });
+      return;
+    }
+
+    const resolvedMemberIds = new Set<string>([user.id]);
+    if (Array.isArray(memberIds)) {
+      const checkById = db.prepare('SELECT id FROM users WHERE id = ? AND is_active = 1');
+      for (const rawId of memberIds) {
+        if (typeof rawId !== 'string' || !rawId.trim()) continue;
+        const found = checkById.get(rawId.trim()) as { id: string } | undefined;
+        if (found) resolvedMemberIds.add(found.id);
+      }
+    }
+    if (Array.isArray(memberUsernames)) {
+      const checkByUsername = db.prepare(
+        'SELECT id FROM users WHERE username = ? COLLATE NOCASE AND is_active = 1'
+      );
+      for (const rawHandle of memberUsernames) {
+        if (typeof rawHandle !== 'string') continue;
+        const clean = rawHandle.replace(/^@/, '').trim();
+        if (!clean) continue;
+        const found = checkByUsername.get(clean) as { id: string } | undefined;
+        if (!found) {
+          res.status(400).json({ error: `Unknown or inactive member @${clean}` });
+          return;
+        }
+        resolvedMemberIds.add(found.id);
+      }
+    }
+
+    let validReadingPaperTitle: string | null = null;
+    const cleanPaperId =
+      typeof readingNowPaperId === 'string' && readingNowPaperId.trim()
+        ? readingNowPaperId.trim()
+        : null;
+    if (cleanPaperId) {
+      const access = getPaperAccess(user, cleanPaperId);
+      if (!access.canRead) {
+        res.status(403).json({ error: 'You do not have access to the selected Reading Now paper' });
+        return;
+      }
+      const pRow = db
+        .prepare('SELECT title FROM papers WHERE id = ? AND deleted_at IS NULL')
+        .get(cleanPaperId) as { title: string } | undefined;
+      if (!pRow) {
+        res.status(404).json({ error: 'Selected Reading Now paper not found' });
+        return;
+      }
+      validReadingPaperTitle = pRow.title;
+    }
+
+    const groupId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const cleanNote = (readingNowNote || '').trim().slice(0, 240);
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO groups (
+           id, name, description, is_all_members, created_by_user_id,
+           reading_now_paper_id, reading_now_note, reading_now_set_by_user_id, reading_now_set_at,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        groupId,
+        cleanName,
+        cleanDesc,
+        user.id,
+        cleanPaperId,
+        cleanPaperId ? cleanNote : '',
+        cleanPaperId ? user.id : null,
+        cleanPaperId ? now : null,
+        now,
+        now
+      );
+
+      const insertMember = db.prepare(
+        'INSERT INTO group_members (group_id, user_id, role, added_at) VALUES (?, ?, ?, ?)'
+      );
+      for (const mId of resolvedMemberIds) {
+        insertMember.run(groupId, mId, mId === user.id ? 'admin' : 'member', now);
+      }
+    })();
+
+    if (cleanPaperId && validReadingPaperTitle) {
+      for (const mId of resolvedMemberIds) {
+        if (mId === user.id) continue;
+        createOrBatchNotification({
+          recipientUserId: mId,
+          actorUserId: user.id,
+          actorUsername: user.username,
+          type: 'group_reading_now',
+          paperId: cleanPaperId,
+          paperTitle: validReadingPaperTitle,
+          groupName: cleanName,
+        });
+      }
+    }
+
+    const created = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as RawGroupRow;
+    res.status(201).json(hydrateGroupBoard(created, user));
+  });
+
+  router.patch('/groups/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const groupId = String(req.params.id);
+    const membership = getGroupMembership(user.id, groupId);
+    if (!membership || !membership.allowed) {
+      res.status(403).json({ error: 'Access denied to this group' });
+      return;
+    }
+
+    const { group, isGroupAdmin } = membership;
+    if (group.is_all_members === 1 && user.role !== 'admin') {
+      res.status(403).json({ error: 'Only administrators can edit the All Members board' });
+      return;
+    }
+    if (group.is_all_members === 0 && !isGroupAdmin && user.role !== 'admin') {
+      res.status(403).json({ error: 'Only group organizers can edit this group' });
+      return;
+    }
+
+    const { name, description, memberIds } = req.body as {
+      name?: string;
+      description?: string;
+      memberIds?: string[];
+    };
+
+    const nextName =
+      typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : group.name;
+    const nextDesc =
+      typeof description === 'string' ? description.trim().slice(0, 240) : group.description;
+    const now = new Date().toISOString();
+
+    db.transaction(() => {
+      db.prepare('UPDATE groups SET name = ?, description = ?, updated_at = ? WHERE id = ?').run(
+        nextName,
+        nextDesc,
+        now,
+        groupId
+      );
+
+      if (group.is_all_members === 0 && Array.isArray(memberIds)) {
+        const nextSet = new Set<string>();
+        if (group.created_by_user_id) nextSet.add(group.created_by_user_id);
+        nextSet.add(user.id);
+        const checkUser = db.prepare('SELECT id FROM users WHERE id = ? AND is_active = 1');
+        for (const rawId of memberIds) {
+          if (typeof rawId !== 'string') continue;
+          const found = checkUser.get(rawId) as { id: string } | undefined;
+          if (found) nextSet.add(found.id);
+        }
+
+        const existingRows = db
+          .prepare('SELECT user_id, role FROM group_members WHERE group_id = ?')
+          .all(groupId) as Array<{ user_id: string; role: 'admin' | 'member' }>;
+        const existingRoleMap = new Map(existingRows.map((r) => [r.user_id, r.role]));
+
+        db.prepare('DELETE FROM group_members WHERE group_id = ?').run(groupId);
+        const ins = db.prepare(
+          'INSERT INTO group_members (group_id, user_id, role, added_at) VALUES (?, ?, ?, ?)'
+        );
+        for (const mId of nextSet) {
+          const role =
+            mId === group.created_by_user_id
+              ? 'admin'
+              : existingRoleMap.get(mId) || 'member';
+          ins.run(groupId, mId, role, now);
+        }
+      }
+    })();
+
+    const updated = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as RawGroupRow;
+    res.json(hydrateGroupBoard(updated, user));
+  });
+
+  router.delete('/groups/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const groupId = String(req.params.id);
+    if (groupId === ALL_MEMBERS_GROUP_ID) {
+      res.status(400).json({ error: 'The All Members board cannot be deleted' });
+      return;
+    }
+    const membership = getGroupMembership(user.id, groupId);
+    if (!membership || !membership.allowed) {
+      res.status(404).json({ error: 'Group not found' });
+      return;
+    }
+    if (!membership.isGroupAdmin && user.role !== 'admin') {
+      res.status(403).json({ error: 'Only group organizers or admins can delete this group' });
+      return;
+    }
+    db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
+    res.json({ ok: true });
+  });
+
+  router.put('/groups/:id/reading-now', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const groupId = String(req.params.id);
+    const membership = getGroupMembership(user.id, groupId);
+    if (!membership || !membership.allowed) {
+      res.status(403).json({ error: 'You are not a member of this group' });
+      return;
+    }
+
+    const { group } = membership;
+    if (group.is_all_members === 1 && user.role !== 'admin') {
+      res
+        .status(403)
+        .json({ error: 'Only an administrator can set Reading Now for all members' });
+      return;
+    }
+
+    const { paperId, note } = req.body as { paperId?: string | null; note?: string };
+    const cleanPaperId = typeof paperId === 'string' && paperId.trim() ? paperId.trim() : null;
+    const cleanNote = typeof note === 'string' ? note.trim().slice(0, 240) : '';
+    const now = new Date().toISOString();
+
+    if (!cleanPaperId) {
+      db.prepare(
+        `UPDATE groups
+         SET reading_now_paper_id = NULL,
+             reading_now_note = '',
+             reading_now_set_by_user_id = NULL,
+             reading_now_set_at = NULL,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(now, groupId);
+
+      const updated = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as RawGroupRow;
+      res.json(hydrateGroupBoard(updated, user));
+      return;
+    }
+
+    const access = getPaperAccess(user, cleanPaperId);
+    if (!access.canRead) {
+      res.status(403).json({ error: 'You do not have access to the selected paper' });
+      return;
+    }
+
+    const paperRow = db
+      .prepare('SELECT id, title, deleted_at FROM papers WHERE id = ?')
+      .get(cleanPaperId) as { id: string; title: string; deleted_at: string | null } | undefined;
+    if (!paperRow || paperRow.deleted_at !== null) {
+      res.status(404).json({ error: 'Selected paper not found' });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE groups
+       SET reading_now_paper_id = ?,
+           reading_now_note = ?,
+           reading_now_set_by_user_id = ?,
+           reading_now_set_at = ?,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(cleanPaperId, cleanNote, user.id, now, now, groupId);
+
+    const updated = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as RawGroupRow;
+    const hydrated = hydrateGroupBoard(updated, user);
+
+    for (const member of hydrated.members) {
+      if (member.userId === user.id) continue;
+      createOrBatchNotification({
+        recipientUserId: member.userId,
+        actorUserId: user.id,
+        actorUsername: user.username,
+        type: 'group_reading_now',
+        paperId: cleanPaperId,
+        paperTitle: paperRow.title,
+        groupName: hydrated.name,
+      });
+    }
+
+    res.json(hydrated);
+  });
+
+  router.get('/groups/:id/messages', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const groupId = String(req.params.id);
+    const membership = getGroupMembership(user.id, groupId);
+    if (!membership || !membership.allowed) {
+      res.status(403).json({ error: 'Access denied to this group' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO group_reads (group_id, user_id, last_read_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(group_id, user_id) DO UPDATE SET last_read_at = excluded.last_read_at`
+    ).run(groupId, user.id, now);
+
+    const freshGroup = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as RawGroupRow;
+    res.json({
+      group: hydrateGroupBoard(freshGroup, user),
+      messages: listGroupMessages(groupId),
+    });
+  });
+
+  router.post('/groups/:id/messages', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const groupId = String(req.params.id);
+    const membership = getGroupMembership(user.id, groupId);
+    if (!membership || !membership.allowed) {
+      res.status(403).json({ error: 'Access denied to this group' });
+      return;
+    }
+
+    const { body, isAnnouncement } = req.body as {
+      body?: string;
+      isAnnouncement?: boolean;
+    };
+    const cleanBody = (body || '').trim();
+    if (!cleanBody || cleanBody.length > 4000) {
+      res.status(400).json({ error: 'Message body is required (max 4,000 characters)' });
+      return;
+    }
+
+    const canAnnounce =
+      membership.group.is_all_members === 1
+        ? user.role === 'admin'
+        : membership.isGroupAdmin || user.role === 'admin';
+    const announcementFlag = Boolean(isAnnouncement) && canAnnounce ? 1 : 0;
+
+    const msgId = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO group_messages (id, group_id, author_id, body, is_announcement, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(msgId, groupId, user.id, cleanBody, announcementFlag, now);
+
+      db.prepare('UPDATE groups SET updated_at = ? WHERE id = ?').run(now, groupId);
+      db.prepare(
+        `INSERT INTO group_reads (group_id, user_id, last_read_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(group_id, user_id) DO UPDATE SET last_read_at = excluded.last_read_at`
+      ).run(groupId, user.id, now);
+    })();
+
+    const newlyEarnedBadges = syncUserBadges(user.id);
+
+    const createdMsg: GroupMessage = {
+      id: msgId,
+      groupId,
+      authorId: user.id,
+      authorUsername: user.username,
+      authorDisplayName: user.displayName,
+      authorAvatarId: user.avatarId,
+      authorRole: user.role,
+      body: cleanBody,
+      isAnnouncement: Boolean(announcementFlag),
+      createdAt: now,
+    };
+
+    res.status(201).json({ message: createdMsg, newlyEarnedBadges });
+  });
+
+  router.delete(
+    '/groups/:id/messages/:messageId',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const user = req.user!;
+      const groupId = String(req.params.id);
+      const messageId = String(req.params.messageId);
+
+      const membership = getGroupMembership(user.id, groupId);
+      if (!membership || !membership.allowed) {
+        res.status(403).json({ error: 'Access denied' });
+        return;
+      }
+
+      const msgRow = db
+        .prepare('SELECT id, author_id FROM group_messages WHERE id = ? AND group_id = ?')
+        .get(messageId, groupId) as { id: string; author_id: string } | undefined;
+      if (!msgRow) {
+        res.status(404).json({ error: 'Message not found' });
+        return;
+      }
+
+      if (msgRow.author_id !== user.id && user.role !== 'admin' && !membership.isGroupAdmin) {
+        res.status(403).json({ error: 'Permission denied' });
+        return;
+      }
+
+      db.prepare('DELETE FROM group_messages WHERE id = ?').run(messageId);
+      res.json({ ok: true });
+    }
+  );
+
+  // ---------------- ACHIEVEMENT BADGES & ADMIN BADGE SETTINGS ----------------
+  const ALLOWED_BADGE_CATEGORIES: BadgeCategory[] = [
+    'annual_reading',
+    'collection',
+    'tags',
+    'engagement',
+  ];
+  const ALLOWED_BADGE_METRICS: BadgeMetric[] = [
+    'papers_read_year',
+    'papers_collected',
+    'distinct_tags',
+    'papers_rated_or_commented',
+    'group_messages',
+  ];
+  const ALLOWED_BADGE_TIERS: BadgeTier[] = ['bronze', 'silver', 'gold', 'platinum'];
+  const ALLOWED_BADGE_ICONS: BadgeIconKey[] = [
+    'book',
+    'flame',
+    'award',
+    'library',
+    'tag',
+    'compass',
+    'sparkles',
+    'message',
+  ];
+
+  router.get('/badges/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.user!;
+    const rawYear = typeof req.query.year === 'string' ? Number(req.query.year) : undefined;
+    const summary = getUserBadgesSummary(
+      user.id,
+      rawYear && Number.isInteger(rawYear) ? rawYear : undefined
+    );
+    res.json(summary);
+  });
+
+  router.get('/admin/badges', requireAuth, requireAdmin, (_req, res) => {
+    res.json(listAllBadgeDefinitions(true));
+  });
+
+  router.post('/admin/badges', requireAuth, requireAdmin, (req, res) => {
+    const {
+      name,
+      description,
+      category,
+      metric,
+      threshold,
+      tier,
+      iconKey,
+      colorHex,
+      isYearly,
+      isEnabled,
+      sortOrder,
+    } = req.body as {
+      name?: string;
+      description?: string;
+      category?: BadgeCategory;
+      metric?: BadgeMetric;
+      threshold?: number;
+      tier?: BadgeTier;
+      iconKey?: BadgeIconKey;
+      colorHex?: string;
+      isYearly?: boolean;
+      isEnabled?: boolean;
+      sortOrder?: number;
+    };
+
+    const cleanName = (name || '').trim().slice(0, 60);
+    if (!cleanName) {
+      res.status(400).json({ error: 'Badge name is required' });
+      return;
+    }
+
+    const nextCategory = ALLOWED_BADGE_CATEGORIES.includes(category as BadgeCategory)
+      ? (category as BadgeCategory)
+      : 'annual_reading';
+    const nextMetric = ALLOWED_BADGE_METRICS.includes(metric as BadgeMetric)
+      ? (metric as BadgeMetric)
+      : 'papers_read_year';
+    const nextThreshold = Math.max(1, Math.min(10000, Math.round(Number(threshold) || 1)));
+    const nextTier = ALLOWED_BADGE_TIERS.includes(tier as BadgeTier)
+      ? (tier as BadgeTier)
+      : 'silver';
+    const nextIcon = ALLOWED_BADGE_ICONS.includes(iconKey as BadgeIconKey)
+      ? (iconKey as BadgeIconKey)
+      : 'award';
+    const nextColor =
+      typeof colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(colorHex.trim())
+        ? colorHex.trim()
+        : '#1e3a8a';
+    const nextYearly =
+      nextMetric === 'papers_read_year' ? 1 : isYearly ? 1 : 0;
+    const nextEnabled = isEnabled === false ? 0 : 1;
+    const nextSort = Number.isFinite(Number(sortOrder)) ? Number(sortOrder) : 200;
+
+    const baseSlug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'badge';
+    const slug = `${baseSlug}-${crypto.randomBytes(3).toString('hex')}`;
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO badge_definitions (
+         id, slug, name, description, category, metric, threshold, tier,
+         icon_key, color_hex, is_yearly, is_enabled, sort_order, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      slug,
+      cleanName,
+      (description || '').trim().slice(0, 200),
+      nextCategory,
+      nextMetric,
+      nextThreshold,
+      nextTier,
+      nextIcon,
+      nextColor,
+      nextYearly,
+      nextEnabled,
+      nextSort,
+      now,
+      now
+    );
+
+    recalculateAllUsersBadges();
+    const row = db
+      .prepare(
+        `SELECT bd.*, (SELECT COUNT(*) FROM user_badges ub WHERE ub.badge_id = bd.id) AS earned_count
+         FROM badge_definitions bd WHERE bd.id = ?`
+      )
+      .get(id) as Parameters<typeof mapBadgeDefinition>[0];
+    res.status(201).json(mapBadgeDefinition(row));
+  });
+
+  router.patch('/admin/badges/:id', requireAuth, requireAdmin, (req, res) => {
+    const badgeId = String(req.params.id);
+    const existing = db
+      .prepare('SELECT * FROM badge_definitions WHERE id = ?')
+      .get(badgeId) as Parameters<typeof mapBadgeDefinition>[0] | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Badge not found' });
+      return;
+    }
+
+    const body = req.body as {
+      name?: string;
+      description?: string;
+      category?: BadgeCategory;
+      metric?: BadgeMetric;
+      threshold?: number;
+      tier?: BadgeTier;
+      iconKey?: BadgeIconKey;
+      colorHex?: string;
+      isYearly?: boolean;
+      isEnabled?: boolean;
+      sortOrder?: number;
+    };
+
+    const nextName =
+      typeof body.name === 'string' && body.name.trim()
+        ? body.name.trim().slice(0, 60)
+        : existing.name;
+    const nextDesc =
+      typeof body.description === 'string'
+        ? body.description.trim().slice(0, 200)
+        : existing.description;
+    const nextCategory = ALLOWED_BADGE_CATEGORIES.includes(body.category as BadgeCategory)
+      ? (body.category as BadgeCategory)
+      : existing.category;
+    const nextMetric = ALLOWED_BADGE_METRICS.includes(body.metric as BadgeMetric)
+      ? (body.metric as BadgeMetric)
+      : existing.metric;
+    const nextThreshold =
+      body.threshold !== undefined
+        ? Math.max(1, Math.min(10000, Math.round(Number(body.threshold) || 1)))
+        : existing.threshold;
+    const nextTier = ALLOWED_BADGE_TIERS.includes(body.tier as BadgeTier)
+      ? (body.tier as BadgeTier)
+      : existing.tier;
+    const nextIcon = ALLOWED_BADGE_ICONS.includes(body.iconKey as BadgeIconKey)
+      ? (body.iconKey as BadgeIconKey)
+      : existing.icon_key;
+    const nextColor =
+      typeof body.colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.colorHex.trim())
+        ? body.colorHex.trim()
+        : existing.color_hex;
+    const nextYearly =
+      nextMetric === 'papers_read_year'
+        ? 1
+        : body.isYearly !== undefined
+          ? body.isYearly
+            ? 1
+            : 0
+          : existing.is_yearly;
+    const nextEnabled =
+      body.isEnabled !== undefined ? (body.isEnabled ? 1 : 0) : existing.is_enabled;
+    const nextSort =
+      body.sortOrder !== undefined && Number.isFinite(Number(body.sortOrder))
+        ? Number(body.sortOrder)
+        : existing.sort_order;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE badge_definitions
+       SET name = ?, description = ?, category = ?, metric = ?, threshold = ?,
+           tier = ?, icon_key = ?, color_hex = ?, is_yearly = ?, is_enabled = ?,
+           sort_order = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      nextName,
+      nextDesc,
+      nextCategory,
+      nextMetric,
+      nextThreshold,
+      nextTier,
+      nextIcon,
+      nextColor,
+      nextYearly,
+      nextEnabled,
+      nextSort,
+      now,
+      badgeId
+    );
+
+    recalculateAllUsersBadges();
+    const updated = db
+      .prepare(
+        `SELECT bd.*, (SELECT COUNT(*) FROM user_badges ub WHERE ub.badge_id = bd.id) AS earned_count
+         FROM badge_definitions bd WHERE bd.id = ?`
+      )
+      .get(badgeId) as Parameters<typeof mapBadgeDefinition>[0];
+    res.json(mapBadgeDefinition(updated));
+  });
+
+  router.delete('/admin/badges/:id', requireAuth, requireAdmin, (req, res) => {
+    const badgeId = String(req.params.id);
+    const info = db.prepare('DELETE FROM badge_definitions WHERE id = ?').run(badgeId);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Badge not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/admin/badges/recalculate', requireAuth, requireAdmin, (_req, res) => {
+    const usersUpdated = recalculateAllUsersBadges();
+    res.json({ ok: true, usersUpdated });
   });
 
   return router;

@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import {
   formatPaperCitation,
   parseAuthorNamesToObjects,
@@ -26,6 +27,7 @@ import type {
 
 interface GoogleScholarViewProps {
   templates: CitationTemplate[];
+  defaultTemplateId?: string;
   citationCollections: CitationCollection[];
   onCollectionsChanged: () => void;
   onOpenManualUpload: () => void;
@@ -60,6 +62,7 @@ function toCitationSource(item: ScholarSearchResult): CitationSource {
 
 export function GoogleScholarView({
   templates,
+  defaultTemplateId,
   citationCollections,
   onCollectionsChanged,
   onOpenManualUpload,
@@ -76,7 +79,7 @@ export function GoogleScholarView({
   // Direct citation modal state
   const [citeTarget, setCiteTarget] = useState<ScholarSearchResult | null>(null);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
-    templates[0]?.id || 'builtin-apa'
+    defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
   const [copiedCite, setCopiedCite] = useState(false);
 
@@ -87,6 +90,12 @@ export function GoogleScholarView({
   const [savingCollectionItem, setSavingCollectionItem] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (defaultTemplateId && templates.some((t) => t.id === defaultTemplateId)) {
+      setSelectedTemplateId(defaultTemplateId);
+    }
+  }, [defaultTemplateId, templates]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -202,7 +211,7 @@ export function GoogleScholarView({
       setCollectionTarget(null);
       onNotify(
         res.duplicate
-          ? 'This reference is already in that citation collection'
+          ? 'This reference is already in that collection'
           : 'Citation added to collection'
       );
     } catch (err) {
@@ -222,7 +231,7 @@ export function GoogleScholarView({
           </h1>
           <p className="text-sm text-slate-600 mt-1">
             Search academic literature, visit publisher or Google Scholar pages in your browser,
-            copy formatted citations, or save references into Citation Collections.
+            copy formatted citations, or save references into My Collections.
           </p>
         </div>
 
@@ -537,9 +546,14 @@ export function GoogleScholarView({
                   type="button"
                   onClick={() => {
                     if (!directCitationText) return;
-                    void navigator.clipboard.writeText(directCitationText);
-                    setCopiedCite(true);
-                    setTimeout(() => setCopiedCite(false), 1800);
+                    void copyTextToClipboard(directCitationText).then((ok) => {
+                      if (ok) {
+                        setCopiedCite(true);
+                        setTimeout(() => setCopiedCite(false), 1800);
+                      } else {
+                        onNotify('Could not copy citation to clipboard');
+                      }
+                    });
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-lg cursor-pointer"
                 >
@@ -552,7 +566,7 @@ export function GoogleScholarView({
         </div>
       )}
 
-      {/* Add to Citation Collection Modal */}
+      {/* Add to My Collections Modal */}
       {collectionTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form
@@ -561,7 +575,7 @@ export function GoogleScholarView({
           >
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <h2 className="font-display text-base font-semibold text-slate-900">
-                Add to Citation Collection
+                Add to Collection
               </h2>
               <button
                 type="button"

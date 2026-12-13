@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AtSign,
+  BookCheck,
   Bookmark,
   BookmarkPlus,
   BookOpen,
@@ -21,29 +22,39 @@ import {
   FolderSync,
   KeyRound,
   LogOut,
+  Mail,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Pin,
   Plus,
+  RotateCcw,
   Search,
   Share2,
   Star,
   Tag,
+  Trash2,
   Upload,
   User as UserIcon,
   X,
 } from 'lucide-react';
+import { AcademicAvatar } from './components/AcademicAvatar.tsx';
+import { BadgesView } from './components/BadgesView.tsx';
 import { CitationStudioView } from './components/CitationStudioView.tsx';
+import { ConfirmDialog } from './components/ConfirmDialog.tsx';
 import { GoogleScholarView } from './components/GoogleScholarView.tsx';
 import { InlineCitationCollectionView } from './components/InlineCitationCollectionView.tsx';
+import { MessagesView } from './components/MessagesView.tsx';
 import { NotificationsBox } from './components/NotificationsBox.tsx';
 import { PaperInspector } from './components/PaperInspector.tsx';
 import { PdfReaderPane, type PendingTextSelection } from './components/PdfReaderPane.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { TagManagerModal } from './components/TagManagerModal.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
 import { UserManagementView } from './components/UserManagementView.tsx';
 import { WelcomeAuthPage } from './components/WelcomeAuthPage.tsx';
+import { APP_VERSION } from './generated/appVersion.ts';
 import { api, setAuthToken } from './lib/api.ts';
 import {
   downloadTextFile,
@@ -51,10 +62,13 @@ import {
   formatAuthorsSummary,
   formatCitationListPlainText,
 } from './lib/citationFormatter.ts';
+import { copyTextToClipboard } from './lib/clipboard.ts';
 import { signOutGoogleDrive } from './lib/googleDriveAuth.tsx';
 import type {
+  BinPaperRecord,
   CitationCollection,
   CitationTemplate,
+  GroupBoard,
   HighlightColor,
   LibrarySettings,
   NotificationItem,
@@ -63,11 +77,29 @@ import type {
   PaperRatingSummary,
   PaperRecord,
   PdfHighlight,
+  TagItem,
+  UserEarnedBadge,
+  UserMessage,
   UserPublic,
 } from './types/folio.ts';
 
-type NavView = 'library' | 'scholar' | 'citations' | 'users' | 'settings';
-type LibraryScope = 'all' | 'favourites' | 'mine' | 'shared' | 'mentions' | 'review';
+type NavView =
+  | 'library'
+  | 'scholar'
+  | 'citations'
+  | 'messages'
+  | 'badges'
+  | 'users'
+  | 'settings';
+type LibraryScope =
+  | 'all'
+  | 'favourites'
+  | 'read'
+  | 'mine'
+  | 'shared'
+  | 'mentions'
+  | 'review'
+  | 'bin';
 type SidebarSectionKey = 'collections' | 'citations' | 'years' | 'tags';
 
 const SIDEBAR_SECTIONS_KEY = 'folio_sidebar_sections_v1';
@@ -109,20 +141,38 @@ export default function App() {
 
   const [papers, setPapers] = useState<PaperRecord[]>([]);
   const [loadingPapers, setLoadingPapers] = useState(false);
+  const [binPapers, setBinPapers] = useState<BinPaperRecord[]>([]);
+  const [loadingBin, setLoadingBin] = useState(false);
+  const [selectedBinIds, setSelectedBinIds] = useState<Set<string>>(new Set());
+  const [binWorking, setBinWorking] = useState(false);
+  const [confirmEmptyBinOpen, setConfirmEmptyBinOpen] = useState(false);
+  const [confirmPermanentDeleteIds, setConfirmPermanentDeleteIds] = useState<string[] | null>(null);
+
   const [facets, setFacets] = useState<{
     counts: {
       all: number;
       favourites: number;
+      read: number;
       mine: number;
       shared: number;
       mentions: number;
       review: number;
+      bin: number;
     };
     years: Array<{ year: number; count: number }>;
-    tags: Array<{ name: string; count: number }>;
+    tags: TagItem[];
     folders: Array<{ name: string; count: number }>;
   }>({
-    counts: { all: 0, favourites: 0, mine: 0, shared: 0, mentions: 0, review: 0 },
+    counts: {
+      all: 0,
+      favourites: 0,
+      read: 0,
+      mine: 0,
+      shared: 0,
+      mentions: 0,
+      review: 0,
+      bin: 0,
+    },
     years: [],
     tags: [],
     folders: [],
@@ -150,6 +200,10 @@ export default function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
 
+  const [messages, setMessages] = useState<UserMessage[]>([]);
+  const [messageUnreadCount, setMessageUnreadCount] = useState(0);
+  const [groups, setGroups] = useState<GroupBoard[]>([]);
+
   const [userDirectory, setUserDirectory] = useState<UserPublic[]>([]);
   const [templates, setTemplates] = useState<CitationTemplate[]>([]);
   const [citationCollections, setCitationCollections] = useState<CitationCollection[]>([]);
@@ -159,8 +213,9 @@ export default function App() {
   const [seedingSample, setSeedingSample] = useState(false);
   const [scanningInbox, setScanningInbox] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [editingTag, setEditingTag] = useState<TagItem | null>(null);
 
-  // Sidebar collapsible sections & inline citation collection state
+  // Sidebar collapsible sections & inline collection state
   const [sidebarSections, setSidebarSections] = useState<Record<SidebarSectionKey, boolean>>(() =>
     loadSidebarSections()
   );
@@ -171,8 +226,10 @@ export default function App() {
   const [quickNewCollectionName, setQuickNewCollectionName] = useState('');
   const [creatingQuickCollection, setCreatingQuickCollection] = useState(false);
 
-  // Multi-select batch actions state
+  // Multi-select & drag-and-drop state
   const [selectedPaperIds, setSelectedPaperIds] = useState<Set<string>>(new Set());
+  const [dragPaperIds, setDragPaperIds] = useState<string[]>([]);
+  const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
   const [batchTagOpen, setBatchTagOpen] = useState(false);
   const [batchTagInput, setBatchTagInput] = useState('');
   const [batchCollectionModalOpen, setBatchCollectionModalOpen] = useState(false);
@@ -181,6 +238,13 @@ export default function App() {
   const [batchWorking, setBatchWorking] = useState(false);
   const [citeStyleId, setCiteStyleId] = useState('');
   const [copiedCiteKey, setCopiedCiteKey] = useState<'batch' | 'collection' | null>(null);
+
+  // Return-context and per-session startup preferences
+  const readerReturnRef = useRef<{
+    navView: NavView;
+    selectedCitationCollectionId: string | null;
+  } | null>(null);
+  const appliedDefaultUserIdRef = useRef<string | null>(null);
 
   // Search input refs for keyboard shortcut `/`
   const librarySearchRef = useRef<HTMLInputElement | null>(null);
@@ -214,6 +278,27 @@ export default function App() {
       });
   }, []);
 
+  const loadMessages = useCallback(async () => {
+    if (!currentUser) return;
+    try {
+      const data = await api.getMessages();
+      setMessages(data.messages);
+      setMessageUnreadCount(data.unreadCount);
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, [currentUser]);
+
+  const loadGroups = useCallback(async () => {
+    if (!currentUser) return;
+    try {
+      const list = await api.getGroups();
+      setGroups(list);
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, [currentUser]);
+
   const loadNotifications = useCallback(async () => {
     if (!currentUser) return;
     try {
@@ -228,13 +313,15 @@ export default function App() {
   const loadWorkspaceBasics = useCallback(async () => {
     if (!currentUser) return;
     try {
-      const [dir, tpls, cols, cfg, facetData, notifData] = await Promise.all([
+      const [dir, tpls, cols, cfg, facetData, notifData, msgData, groupList] = await Promise.all([
         api.getUserDirectory(),
         api.getCitationTemplates(),
         api.getCitationCollections(),
         api.getSettings(),
         api.getFacets(),
         api.getNotifications(),
+        api.getMessages(),
+        api.getGroups(),
       ]);
       setUserDirectory(dir);
       setTemplates(tpls);
@@ -243,6 +330,56 @@ export default function App() {
       setFacets(facetData);
       setNotifications(notifData.notifications);
       setUnreadCount(notifData.unreadCount);
+      setMessages(msgData.messages);
+      setMessageUnreadCount(msgData.unreadCount);
+      setGroups(groupList);
+
+      if (appliedDefaultUserIdRef.current !== currentUser.id) {
+        appliedDefaultUserIdRef.current = currentUser.id;
+        const pref = currentUser.defaultCollection || 'all';
+        if (
+          pref === 'scholar' ||
+          pref === 'citations' ||
+          pref === 'messages' ||
+          pref === 'badges'
+        ) {
+          setNavView(pref);
+          setSelectedCitationCollectionId(null);
+        } else if (pref.startsWith('collection:')) {
+          const targetColId = pref.slice('collection:'.length);
+          if (cols.some((c) => c.id === targetColId)) {
+            setNavView('library');
+            setSelectedCitationCollectionId(targetColId);
+          } else {
+            setNavView('library');
+            setScope('all');
+          }
+        } else if (pref.startsWith('year:')) {
+          const y = Number(pref.slice('year:'.length));
+          setNavView('library');
+          setScope('all');
+          setSelectedCitationCollectionId(null);
+          if (!Number.isNaN(y) && y > 0) setSelectedYear(y);
+        } else if (pref.startsWith('tag:')) {
+          setNavView('library');
+          setScope('all');
+          setSelectedCitationCollectionId(null);
+          setSelectedTag(pref.slice('tag:'.length));
+        } else if (
+          pref === 'all' ||
+          pref === 'favourites' ||
+          pref === 'read' ||
+          pref === 'mine' ||
+          pref === 'shared' ||
+          pref === 'mentions' ||
+          pref === 'review' ||
+          pref === 'bin'
+        ) {
+          setNavView('library');
+          setScope(pref);
+          setSelectedCitationCollectionId(null);
+        }
+      }
     } catch {
       // Ignore transient errors
     }
@@ -258,8 +395,26 @@ export default function App() {
     }
   }, [currentUser]);
 
+  const loadBinPapers = useCallback(async () => {
+    if (!currentUser) return;
+    setLoadingBin(true);
+    try {
+      const [items, facetData] = await Promise.all([api.getBinPapers(), api.getFacets()]);
+      setBinPapers(items);
+      setFacets(facetData);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to load Bin');
+    } finally {
+      setLoadingBin(false);
+    }
+  }, [currentUser, notify]);
+
   const loadPapers = useCallback(async () => {
     if (!currentUser) return;
+    if (scope === 'bin') {
+      await loadBinPapers();
+      return;
+    }
     setLoadingPapers(true);
     try {
       const [list, facetData] = await Promise.all([
@@ -279,7 +434,7 @@ export default function App() {
     } finally {
       setLoadingPapers(false);
     }
-  }, [currentUser, debouncedQuery, scope, selectedYear, selectedTag, sortBy, notify]);
+  }, [currentUser, debouncedQuery, scope, selectedYear, selectedTag, sortBy, notify, loadBinPapers]);
 
   useEffect(() => {
     if (currentUser) {
@@ -291,9 +446,11 @@ export default function App() {
     if (!currentUser) return;
     const interval = setInterval(() => {
       void loadNotifications();
+      void loadMessages();
+      void loadGroups();
     }, 20000);
     return () => clearInterval(interval);
-  }, [currentUser, loadNotifications]);
+  }, [currentUser, loadNotifications, loadMessages, loadGroups]);
 
   useEffect(() => {
     if (currentUser) {
@@ -302,7 +459,18 @@ export default function App() {
   }, [currentUser, loadPapers]);
 
   useEffect(() => {
+    if (!currentUser?.defaultCitationTemplateId) return;
+    const plain = templates.filter(
+      (t) => t.authorStyle !== 'bibtex' && t.authorStyle !== 'ris'
+    );
+    if (plain.some((t) => t.id === currentUser.defaultCitationTemplateId)) {
+      setCiteStyleId(currentUser.defaultCitationTemplateId);
+    }
+  }, [currentUser?.defaultCitationTemplateId, templates]);
+
+  useEffect(() => {
     setSelectedPaperIds(new Set());
+    setSelectedBinIds(new Set());
     setBatchTagOpen(false);
     setBatchTagInput('');
   }, [scope, selectedYear, selectedTag, debouncedQuery, selectedCitationCollectionId]);
@@ -319,7 +487,25 @@ export default function App() {
     });
   }
 
+  const closeReader = useCallback(() => {
+    setSelectedPaper(null);
+    setSelectedHighlights([]);
+    setSelectedRatings([]);
+    setPendingQuote(null);
+    setPdfFocusLocation(null);
+    setReaderExpanded(false);
+    const returnTo = readerReturnRef.current;
+    readerReturnRef.current = null;
+    if (returnTo) {
+      setNavView(returnTo.navView);
+      setSelectedCitationCollectionId(returnTo.selectedCitationCollectionId);
+    }
+  }, []);
+
   async function openPaper(paper: PaperRecord) {
+    if (!selectedPaper) {
+      readerReturnRef.current = { navView, selectedCitationCollectionId };
+    }
     setSelectedPaper(paper);
     setSelectedHighlights([]);
     setSelectedRatings([]);
@@ -339,8 +525,10 @@ export default function App() {
   }
 
   async function openPaperById(paperId: string) {
+    if (!selectedPaper) {
+      readerReturnRef.current = { navView, selectedCitationCollectionId };
+    }
     setNavView('library');
-    setSelectedCitationCollectionId(null);
     setSelectedHighlights([]);
     setSelectedRatings([]);
     setPendingQuote(null);
@@ -358,6 +546,20 @@ export default function App() {
     }
   }
 
+  const notifyEarnedBadges = useCallback(
+    (badges: UserEarnedBadge[]) => {
+      if (!badges || badges.length === 0) return;
+      if (badges.length === 1) {
+        notify(`Badge unlocked: ${badges[0].badge.name}!`);
+      } else {
+        notify(
+          `Unlocked ${badges.length} badges: ${badges.map((b) => b.badge.name).join(', ')}!`
+        );
+      }
+    },
+    [notify]
+  );
+
   async function handleTogglePin(paper: PaperRecord) {
     try {
       const res = paper.isPinned
@@ -374,6 +576,41 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not update favourite status');
     }
+  }
+
+  async function handleToggleReadById(paperId: string, currentlyRead: boolean) {
+    try {
+      if (currentlyRead) {
+        await api.unmarkPaperRead(paperId);
+        setSelectedPaper((prev) =>
+          prev?.id === paperId ? { ...prev, isRead: false, readAt: null } : prev
+        );
+        setPapers((prev) =>
+          prev.map((p) => (p.id === paperId ? { ...p, isRead: false, readAt: null } : p))
+        );
+        notify('Marked as unread');
+      } else {
+        const res = await api.markPaperRead(paperId);
+        setSelectedPaper((prev) =>
+          prev?.id === paperId ? { ...prev, isRead: true, readAt: res.readAt } : prev
+        );
+        setPapers((prev) =>
+          prev.map((p) => (p.id === paperId ? { ...p, isRead: true, readAt: res.readAt } : p))
+        );
+        if (res.newlyEarnedBadges.length > 0) {
+          notifyEarnedBadges(res.newlyEarnedBadges);
+        } else {
+          notify('Marked paper as read');
+        }
+      }
+      await loadPapers();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not update read status');
+    }
+  }
+
+  async function handleToggleRead(paper: PaperRecord) {
+    await handleToggleReadById(paper.id, paper.isRead);
   }
 
   async function handleCreateHighlight(sel: PendingTextSelection, color: HighlightColor) {
@@ -414,8 +651,10 @@ export default function App() {
       }
     }
 
+    if (!selectedPaper) {
+      readerReturnRef.current = { navView, selectedCitationCollectionId };
+    }
     setNavView('library');
-    setSelectedCitationCollectionId(null);
 
     if (item.paperId) {
       try {
@@ -436,8 +675,15 @@ export default function App() {
       }
     }
 
+    readerReturnRef.current = null;
+    setSelectedCitationCollectionId(null);
     setSelectedPaper(null);
-    setScope(item.type === 'comment_mention' ? 'mentions' : 'shared');
+    if (item.type === 'group_reading_now') {
+      setNavView('messages');
+      void loadGroups();
+    } else {
+      setScope(item.type === 'comment_mention' ? 'mentions' : 'shared');
+    }
   }
 
   async function handleMarkAllNotificationsRead() {
@@ -467,6 +713,8 @@ export default function App() {
       // Ignore
     }
     void signOutGoogleDrive();
+    appliedDefaultUserIdRef.current = null;
+    readerReturnRef.current = null;
     setAuthToken(null);
     setCurrentUser(null);
     setSelectedPaper(null);
@@ -476,7 +724,11 @@ export default function App() {
     setPendingQuote(null);
     setPdfFocusLocation(null);
     setPapers([]);
+    setBinPapers([]);
     setCitationCollections([]);
+    setMessages([]);
+    setMessageUnreadCount(0);
+    setGroups([]);
     setScope('all');
     setSearchQuery('');
     setDebouncedQuery('');
@@ -484,6 +736,7 @@ export default function App() {
     setSelectedTag('');
     setSelectedCitationCollectionId(null);
     setSelectedPaperIds(new Set());
+    setSelectedBinIds(new Set());
     setNotifications([]);
     setUnreadCount(0);
     setNotificationsOpen(false);
@@ -503,7 +756,7 @@ export default function App() {
       await reloadCitationCollections();
       setSelectedCitationCollectionId(created.id);
       setSelectedPaper(null);
-      notify(`Created citation collection "${created.name}"`);
+      notify(`Created collection "${created.name}"`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not create collection');
     } finally {
@@ -553,6 +806,30 @@ export default function App() {
     }
   }
 
+  async function handleBatchMarkRead(read: boolean) {
+    const ids = papers.filter((p) => selectedPaperIds.has(p.id)).map((p) => p.id);
+    if (ids.length === 0) return;
+    setBatchWorking(true);
+    try {
+      const res = await api.batchMarkPapersRead(ids, read);
+      await loadPapers();
+      setSelectedPaperIds(new Set());
+      if (read && res.newlyEarnedBadges.length > 0) {
+        notifyEarnedBadges(res.newlyEarnedBadges);
+      } else {
+        notify(
+          read
+            ? `Marked ${res.updatedCount} paper${res.updatedCount === 1 ? '' : 's'} as read`
+            : `Marked ${res.updatedCount} paper${res.updatedCount === 1 ? '' : 's'} as unread`
+        );
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Batch read update failed');
+    } finally {
+      setBatchWorking(false);
+    }
+  }
+
   async function handleBatchAddTag(e: React.FormEvent) {
     e.preventDefault();
     const clean = batchTagInput.trim();
@@ -593,7 +870,7 @@ export default function App() {
         colName = created.name;
       }
       if (!colId) {
-        notify('Select or create a citation collection first');
+        notify('Select or create a collection first');
         return;
       }
       const res = await api.batchAddPapersToCitationCollection(colId, ids);
@@ -613,6 +890,179 @@ export default function App() {
     }
   }
 
+  async function handleBatchMoveToBin(idsOverride?: string[]) {
+    const ids =
+      idsOverride && idsOverride.length > 0
+        ? idsOverride
+        : papers.filter((p) => selectedPaperIds.has(p.id)).map((p) => p.id);
+    if (ids.length === 0) return;
+    setBatchWorking(true);
+    try {
+      const res = await api.batchDeletePapers(ids);
+      setSelectedPaperIds(new Set());
+      await loadPapers();
+      const skipMsg =
+        res.skippedCount > 0 ? ` (${res.skippedCount} non-owned paper(s) skipped)` : '';
+      notify(`Moved ${res.deletedCount} paper(s) to Bin${skipMsg}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not move papers to Bin');
+    } finally {
+      setBatchWorking(false);
+    }
+  }
+
+  async function handleRestoreBinPapers(ids: string[]) {
+    if (ids.length === 0) return;
+    setBinWorking(true);
+    try {
+      if (ids.length === 1) {
+        await api.restorePaper(ids[0]);
+        notify('Paper restored to your library');
+      } else {
+        const res = await api.batchRestorePapers(ids);
+        const skipNote =
+          res.skippedConflict > 0
+            ? ` (${res.skippedConflict} skipped because an identical PDF already exists)`
+            : '';
+        notify(`Restored ${res.restoredCount} paper(s)${skipNote}`);
+      }
+      setSelectedBinIds(new Set());
+      await loadBinPapers();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not restore paper(s)');
+    } finally {
+      setBinWorking(false);
+    }
+  }
+
+  async function handleConfirmPermanentDelete() {
+    if (!confirmPermanentDeleteIds || confirmPermanentDeleteIds.length === 0) return;
+    setBinWorking(true);
+    try {
+      await Promise.all(confirmPermanentDeleteIds.map((id) => api.deletePaper(id, true)));
+      notify(`Permanently deleted ${confirmPermanentDeleteIds.length} paper(s)`);
+      setConfirmPermanentDeleteIds(null);
+      setSelectedBinIds(new Set());
+      await loadBinPapers();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not permanently delete paper(s)');
+    } finally {
+      setBinWorking(false);
+    }
+  }
+
+  async function handleConfirmEmptyBin() {
+    setBinWorking(true);
+    try {
+      const res = await api.emptyBin();
+      setConfirmEmptyBinOpen(false);
+      setSelectedBinIds(new Set());
+      await loadBinPapers();
+      notify(`Emptied Bin (${res.deletedCount} paper(s) permanently removed)`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not empty Bin');
+    } finally {
+      setBinWorking(false);
+    }
+  }
+
+  async function handleSaveTagStyle(
+    tagId: string,
+    updates: { name: string; bgColor: string; textColor: string }
+  ) {
+    const existing = facets.tags.find((t) => t.id === tagId);
+    const updated = await api.updateTag(tagId, updates);
+    if (existing && selectedTag.toLowerCase() === existing.name.toLowerCase()) {
+      setSelectedTag(updated.name);
+    }
+    await loadPapers();
+    if (selectedPaper && existing) {
+      setSelectedPaper((prev) =>
+        prev
+          ? {
+              ...prev,
+              tags: prev.tags.map((t) =>
+                t.toLowerCase() === existing.name.toLowerCase() ? updated.name : t
+              ),
+            }
+          : prev
+      );
+    }
+    notify(`Updated tag #${updated.name}`);
+  }
+
+  function extractDroppedPaperIds(e: React.DragEvent): string[] {
+    try {
+      const raw = e.dataTransfer.getData('text/plain');
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x): x is string => typeof x === 'string' && x.length > 0);
+        }
+      }
+    } catch {
+      // Ignore parse errors
+    }
+    return dragPaperIds;
+  }
+
+  async function handleDropOnFavourites(e: React.DragEvent) {
+    e.preventDefault();
+    setDragOverTarget(null);
+    const ids = extractDroppedPaperIds(e);
+    setDragPaperIds([]);
+    if (ids.length === 0) return;
+    try {
+      const res = await api.batchPinPapers(ids, true);
+      await loadPapers();
+      notify(`Pinned ${res.updatedCount} paper(s) to Favourites`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not pin paper(s)');
+    }
+  }
+
+  async function handleDropOnBin(e: React.DragEvent) {
+    e.preventDefault();
+    setDragOverTarget(null);
+    const ids = extractDroppedPaperIds(e);
+    setDragPaperIds([]);
+    if (ids.length === 0) return;
+    await handleBatchMoveToBin(ids);
+  }
+
+  async function handleDropOnCollection(e: React.DragEvent, col: CitationCollection) {
+    e.preventDefault();
+    setDragOverTarget(null);
+    const ids = extractDroppedPaperIds(e);
+    setDragPaperIds([]);
+    if (ids.length === 0) return;
+    try {
+      const res = await api.batchAddPapersToCitationCollection(col.id, ids);
+      await reloadCitationCollections();
+      const skippedNote =
+        res.skippedCount > 0 ? ` (${res.skippedCount} already in collection)` : '';
+      notify(`Added ${res.addedCount} citation(s) to "${col.name}"${skippedNote}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not add papers to collection');
+    }
+  }
+
+  async function handleDropOnTag(e: React.DragEvent, tagName: string) {
+    e.preventDefault();
+    setDragOverTarget(null);
+    const ids = extractDroppedPaperIds(e);
+    setDragPaperIds([]);
+    if (ids.length === 0) return;
+    try {
+      const res = await api.batchAddTagToPapers(ids, tagName);
+      await loadPapers();
+      const skipMsg = res.skippedReadOnly > 0 ? ` (${res.skippedReadOnly} read-only skipped)` : '';
+      notify(`Assigned #${res.tag} to ${res.updatedCount} paper(s)${skipMsg}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not assign tag');
+    }
+  }
+
   const plainTextTemplates = templates.filter(
     (t) => t.authorStyle !== 'bibtex' && t.authorStyle !== 'ris'
   );
@@ -627,18 +1077,18 @@ export default function App() {
   ) {
     if (!activeCiteTemplate || targetPapers.length === 0) return;
     const text = formatCitationListPlainText(targetPapers, activeCiteTemplate);
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedCiteKey(sourceKey);
-      setTimeout(() => {
-        setCopiedCiteKey((prev) => (prev === sourceKey ? null : prev));
-      }, 1800);
-      notify(
-        `Copied ${targetPapers.length} ${targetPapers.length === 1 ? 'citation' : 'citations'} (${activeCiteTemplate.name})`
-      );
-    } catch {
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
       notify('Could not write citations to clipboard');
+      return;
     }
+    setCopiedCiteKey(sourceKey);
+    setTimeout(() => {
+      setCopiedCiteKey((prev) => (prev === sourceKey ? null : prev));
+    }, 1800);
+    notify(
+      `Copied ${targetPapers.length} ${targetPapers.length === 1 ? 'citation' : 'citations'} (${activeCiteTemplate.name})`
+    );
   }
 
   function handleBatchExport(ext: 'bib' | 'ris') {
@@ -709,11 +1159,7 @@ export default function App() {
         }
         if (navView === 'library' && selectedPaper) {
           e.preventDefault();
-          setSelectedPaper(null);
-          setSelectedHighlights([]);
-          setSelectedRatings([]);
-          setPendingQuote(null);
-          setReaderExpanded(false);
+          closeReader();
           return;
         }
       }
@@ -729,7 +1175,7 @@ export default function App() {
         ) {
           return;
         }
-        if (showUploadModal || batchCollectionModalOpen) return;
+        if (showUploadModal || batchCollectionModalOpen || editingTag) return;
         if (navView === 'library' && !selectedPaper) {
           e.preventDefault();
           if (selectedCitationCollectionId) {
@@ -754,6 +1200,8 @@ export default function App() {
     creatingQuickCollection,
     notificationsOpen,
     profileMenuOpen,
+    editingTag,
+    closeReader,
   ]);
 
   if (!authChecked) {
@@ -777,6 +1225,12 @@ export default function App() {
   }
 
   const availableTagNames = facets.tags.map((t) => t.name);
+  const tagStyleMap = new Map<string, TagItem>(
+    facets.tags.map((t) => [t.name.toLowerCase(), t])
+  );
+  const visibleSelectedPapers = papers.filter((p) => selectedPaperIds.has(p.id));
+  const groupUnreadCount = groups.reduce((acc, g) => acc + g.unreadCount, 0);
+  const totalMessagesUnread = messageUnreadCount + groupUnreadCount;
 
   return (
     <div className="h-screen flex flex-col bg-white text-slate-900 overflow-hidden">
@@ -789,6 +1243,7 @@ export default function App() {
             setNavView('library');
             setSelectedCitationCollectionId(null);
             setSelectedPaper(null);
+            readerReturnRef.current = null;
           }}
           className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
         >
@@ -829,6 +1284,37 @@ export default function App() {
             }`}
           >
             Citations
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNavView('messages');
+              void loadMessages();
+              void loadGroups();
+            }}
+            className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              navView === 'messages'
+                ? 'border-blue-900 text-slate-900'
+                : 'border-transparent hover:text-slate-900'
+            }`}
+          >
+            <span>Messages</span>
+            {totalMessagesUnread > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold tabular-nums rounded bg-blue-900 text-white">
+                {totalMessagesUnread}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setNavView('badges')}
+            className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              navView === 'badges'
+                ? 'border-blue-900 text-slate-900'
+                : 'border-transparent hover:text-slate-900'
+            }`}
+          >
+            <span>Badges</span>
           </button>
           {currentUser.role === 'admin' && (
             <button
@@ -875,7 +1361,7 @@ export default function App() {
               onClick={() => setProfileMenuOpen((v) => !v)}
               className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <UserIcon className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <AcademicAvatar avatarId={currentUser.avatarId} size="xs" />
               <span className="font-medium text-slate-900 max-w-[140px] truncate">
                 {currentUser.displayName}
               </span>
@@ -902,19 +1388,22 @@ export default function App() {
                   onClick={() => setProfileMenuOpen(false)}
                 />
                 <div className="absolute right-0 top-11 z-40 w-64 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">
-                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50">
-                    <div className="text-xs font-semibold text-slate-900 truncate">
-                      {currentUser.displayName}
-                    </div>
-                    <div className="text-xs text-slate-500 mt-0.5">
-                      <span className="font-mono">@{currentUser.username}</span> ·{' '}
-                      {currentUser.role === 'admin' ? 'Administrator' : 'Member'}
-                    </div>
-                    {currentUser.email && (
-                      <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                        {currentUser.email}
+                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center gap-3">
+                    <AcademicAvatar avatarId={currentUser.avatarId} size="sm" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 truncate">
+                        {currentUser.displayName}
                       </div>
-                    )}
+                      <div className="text-xs text-slate-500 mt-0.5">
+                        <span className="font-mono">@{currentUser.username}</span> ·{' '}
+                        {currentUser.role === 'admin' ? 'Administrator' : 'Member'}
+                      </div>
+                      {currentUser.email && (
+                        <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                          {currentUser.email}
+                        </div>
+                      )}
+                    </div>
                   </div>
                   <div className="p-1.5 space-y-0.5 text-xs">
                     <button
@@ -1043,6 +1532,12 @@ export default function App() {
                             icon: Pin,
                           },
                           {
+                            id: 'read',
+                            label: 'Read',
+                            count: facets.counts.read,
+                            icon: BookCheck,
+                          },
+                          {
                             id: 'mine',
                             label: 'My Library',
                             count: facets.counts.mine,
@@ -1066,29 +1561,63 @@ export default function App() {
                             count: facets.counts.review,
                             icon: AlertCircle,
                           },
+                          {
+                            id: 'bin',
+                            label: 'Bin',
+                            count: facets.counts.bin,
+                            icon: Trash2,
+                          },
                         ] as const
                       ).map((item) => {
                         const Icon = item.icon;
                         const active = !activeCitationCollection && scope === item.id;
+                        const isDroppable = item.id === 'favourites' || item.id === 'bin';
+                        const dropKey = `scope:${item.id}`;
+                        const isHoveredDrop = isDroppable && dragOverTarget === dropKey;
                         return (
                           <button
                             key={item.id}
                             type="button"
+                            onDragOver={
+                              isDroppable
+                                ? (e) => {
+                                    e.preventDefault();
+                                    setDragOverTarget(dropKey);
+                                  }
+                                : undefined
+                            }
+                            onDragLeave={
+                              isDroppable
+                                ? () => {
+                                    setDragOverTarget((prev) => (prev === dropKey ? null : prev));
+                                  }
+                                : undefined
+                            }
+                            onDrop={
+                              item.id === 'favourites'
+                                ? (e) => void handleDropOnFavourites(e)
+                                : item.id === 'bin'
+                                  ? (e) => void handleDropOnBin(e)
+                                  : undefined
+                            }
                             onClick={() => {
                               setSelectedCitationCollectionId(null);
                               setScope(item.id);
                               setSelectedPaper(null);
+                              readerReturnRef.current = null;
                             }}
                             className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-white text-blue-900 font-semibold border border-slate-200'
-                                : 'text-slate-700 hover:bg-slate-100'
+                              isHoveredDrop
+                                ? 'bg-blue-100 text-blue-950 ring-1 ring-blue-500 font-semibold'
+                                : active
+                                  ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                                  : 'text-slate-700 hover:bg-slate-100'
                             }`}
                           >
                             <span className="inline-flex items-center gap-2 truncate">
                               <Icon
                                 className={`w-3.5 h-3.5 shrink-0 ${
-                                  active ? 'text-blue-900' : 'text-slate-400'
+                                  active || isHoveredDrop ? 'text-blue-900' : 'text-slate-400'
                                 }`}
                               />
                               <span className="truncate">{item.label}</span>
@@ -1103,7 +1632,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Section 2: Citation-Only Collections */}
+                {/* Section 2: My Collections */}
                 <div className="pt-2 border-t border-slate-200/80">
                   <div className="flex items-center justify-between px-2 py-1">
                     <button
@@ -1116,7 +1645,7 @@ export default function App() {
                       ) : (
                         <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
                       )}
-                      Citation Collections
+                      My Collections
                     </button>
                     <button
                       type="button"
@@ -1171,30 +1700,43 @@ export default function App() {
 
                       {citationCollections.length === 0 && !quickNewCollectionOpen ? (
                         <p className="px-2.5 py-1 text-[11px] text-slate-400">
-                          No citation collections yet
+                          No collections yet
                         </p>
                       ) : (
                         <div className="space-y-0.5">
                           {citationCollections.map((col) => {
                             const active = activeCitationCollection?.id === col.id;
+                            const dropKey = `col:${col.id}`;
+                            const isHoveredDrop = dragOverTarget === dropKey;
                             return (
                               <button
                                 key={col.id}
                                 type="button"
+                                onDragOver={(e) => {
+                                  e.preventDefault();
+                                  setDragOverTarget(dropKey);
+                                }}
+                                onDragLeave={() =>
+                                  setDragOverTarget((prev) => (prev === dropKey ? null : prev))
+                                }
+                                onDrop={(e) => void handleDropOnCollection(e, col)}
                                 onClick={() => {
                                   setSelectedCitationCollectionId(col.id);
                                   setSelectedPaper(null);
+                                  readerReturnRef.current = null;
                                 }}
                                 className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
-                                  active
-                                    ? 'bg-white text-blue-900 font-semibold border border-slate-200'
-                                    : 'text-slate-700 hover:bg-slate-100'
+                                  isHoveredDrop
+                                    ? 'bg-blue-100 text-blue-950 ring-1 ring-blue-500 font-semibold'
+                                    : active
+                                      ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                                      : 'text-slate-700 hover:bg-slate-100'
                                 }`}
                               >
                                 <span className="inline-flex items-center gap-2 truncate">
                                   <Bookmark
                                     className={`w-3.5 h-3.5 shrink-0 ${
-                                      active ? 'text-blue-900' : 'text-slate-400'
+                                      active || isHoveredDrop ? 'text-blue-900' : 'text-slate-400'
                                     }`}
                                   />
                                   <span className="truncate">{col.name}</span>
@@ -1305,39 +1847,71 @@ export default function App() {
                       <div className="mt-1 space-y-0.5 text-xs">
                         {facets.tags.map((t) => {
                           const active = !activeCitationCollection && selectedTag === t.name;
+                          const dropKey = `tag:${t.name}`;
+                          const isHoveredDrop = dragOverTarget === dropKey;
                           return (
-                            <button
-                              key={t.name}
-                              type="button"
-                              onClick={() => {
-                                setSelectedCitationCollectionId(null);
-                                setSelectedPaper(null);
-                                setSelectedTag((prev) => (prev === t.name ? '' : t.name));
+                            <div
+                              key={t.id}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setDragOverTarget(dropKey);
                               }}
-                              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
-                                active
-                                  ? 'bg-white text-blue-900 font-semibold border border-slate-200'
-                                  : 'text-slate-700 hover:bg-slate-100'
+                              onDragLeave={() =>
+                                setDragOverTarget((prev) => (prev === dropKey ? null : prev))
+                              }
+                              onDrop={(e) => void handleDropOnTag(e, t.name)}
+                              className={`group w-full flex items-center justify-between px-2 py-1 rounded-md transition-colors ${
+                                isHoveredDrop
+                                  ? 'bg-blue-100 text-blue-950 ring-1 ring-blue-500 font-semibold'
+                                  : active
+                                    ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                                    : 'text-slate-700 hover:bg-slate-100'
                               }`}
                             >
-                              <span className="inline-flex items-center gap-2 truncate">
-                                <Tag
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    active ? 'text-blue-900' : 'text-slate-400'
-                                  }`}
-                                />
-                                <span className="truncate">#{t.name}</span>
-                              </span>
-                              <span className="font-mono tabular-nums text-slate-400 shrink-0 ml-2">
-                                {t.count}
-                              </span>
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCitationCollectionId(null);
+                                  setSelectedPaper(null);
+                                  if (scope === 'bin') setScope('all');
+                                  setSelectedTag((prev) => (prev === t.name ? '' : t.name));
+                                }}
+                                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-0.5"
+                              >
+                                <span
+                                  className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-black/10 truncate max-w-[138px]"
+                                  style={{ backgroundColor: t.bgColor, color: t.textColor }}
+                                >
+                                  #{t.name}
+                                </span>
+                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                                <button
+                                  type="button"
+                                  title={`Edit tag #${t.name} colors`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingTag(t);
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-blue-900 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                </button>
+                                <span className="font-mono tabular-nums text-slate-400">
+                                  {t.count ?? 0}
+                                </span>
+                              </div>
+                            </div>
                           );
                         })}
                       </div>
                     )}
                   </div>
                 )}
+              </div>
+              <div className="mt-auto px-4 py-2.5 border-t border-slate-200/80 text-[11px] text-slate-400 flex items-center justify-between shrink-0">
+                <span>Folio</span>
+                <span className="font-mono">{APP_VERSION}</span>
               </div>
             </aside>
           )}
@@ -1348,6 +1922,7 @@ export default function App() {
               <InlineCitationCollectionView
                 collection={activeCitationCollection}
                 templates={templates}
+                defaultTemplateId={currentUser.defaultCitationTemplateId}
                 searchInputRef={inlineCollectionSearchRef}
                 onCollectionsChanged={() => void reloadCitationCollections()}
                 onCollectionDeleted={() => {
@@ -1358,6 +1933,161 @@ export default function App() {
                 onOpenScholar={() => setNavView('scholar')}
                 onNotify={notify}
               />
+            ) : !selectedPaper && scope === 'bin' ? (
+              <div className="flex-1 flex flex-col min-h-0 bg-white">
+                <div className="px-6 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-4 shrink-0">
+                  <div>
+                    <h2 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
+                      <Trash2 className="w-4 h-4 text-slate-500" />
+                      <span>Deleted Papers Bin</span>
+                      <span className="font-mono text-xs text-slate-500 tabular-nums">
+                        ({binPapers.length})
+                      </span>
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Papers moved to the Bin are kept for 30 days before permanent deletion.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedBinIds.size > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={binWorking}
+                          onClick={() => void handleRestoreBinPapers(Array.from(selectedBinIds))}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Restore Selected ({selectedBinIds.size})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={binWorking}
+                          onClick={() => setConfirmPermanentDeleteIds(Array.from(selectedBinIds))}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 disabled:opacity-50 rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete Forever ({selectedBinIds.size})
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      disabled={binWorking || binPapers.length === 0}
+                      onClick={() => setConfirmEmptyBinOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 bg-white hover:bg-red-50 disabled:opacity-50 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Empty Bin
+                    </button>
+                    <NotificationsBox
+                      open={notificationsOpen}
+                      onToggle={() => setNotificationsOpen((v) => !v)}
+                      onClose={() => setNotificationsOpen(false)}
+                      notifications={notifications}
+                      unreadCount={unreadCount}
+                      onSelectNotification={(item) => void handleSelectNotification(item)}
+                      onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+                      onClearRead={() => void handleClearReadNotifications()}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto">
+                  {loadingBin ? (
+                    <div className="p-8 text-center text-xs text-slate-500">Loading Bin...</div>
+                  ) : binPapers.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center p-10 text-center max-w-md mx-auto">
+                      <Trash2 className="w-9 h-9 text-slate-300 mb-3" />
+                      <h3 className="font-display text-base font-semibold text-slate-900">
+                        The Bin is empty
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                        Deleted papers appear here for 30 days so you can restore them if needed.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200">
+                      {binPapers.map((bp) => {
+                        const checked = selectedBinIds.has(bp.id);
+                        return (
+                          <div
+                            key={bp.id}
+                            className={`px-6 py-4 flex items-start justify-between gap-4 ${
+                              checked ? 'bg-blue-50/40' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3 min-w-0 flex-1">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                aria-label={`Select ${bp.title}`}
+                                onChange={() =>
+                                  setSelectedBinIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(bp.id)) next.delete(bp.id);
+                                    else next.add(bp.id);
+                                    return next;
+                                  })
+                                }
+                                className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-sm font-semibold text-slate-900 truncate">
+                                  {bp.title}
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
+                                  <span>{formatAuthorsSummary(bp.authors)}</span>
+                                  <span className="text-slate-300" aria-hidden="true">
+                                    ·
+                                  </span>
+                                  <span className="font-mono tabular-nums">
+                                    {bp.year || 'n.d.'}
+                                  </span>
+                                  <span className="text-slate-300" aria-hidden="true">
+                                    ·
+                                  </span>
+                                  <span className="text-amber-700 font-medium tabular-nums">
+                                    {bp.daysRemaining} {bp.daysRemaining === 1 ? 'day' : 'days'} left
+                                  </span>
+                                  <span className="text-slate-300" aria-hidden="true">
+                                    ·
+                                  </span>
+                                  <span className="text-slate-400">
+                                    Deleted {new Date(bp.deletedAt).toLocaleDateString()}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={binWorking}
+                                onClick={() => void handleRestoreBinPapers([bp.id])}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                Restore
+                              </button>
+                              <button
+                                type="button"
+                                disabled={binWorking}
+                                onClick={() => setConfirmPermanentDeleteIds([bp.id])}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete Forever
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
             ) : !selectedPaper ? (
               <>
                 {/* Search & Sort Toolbar */}
@@ -1409,19 +2139,30 @@ export default function App() {
                         )}
                         <button
                           type="button"
-                          onClick={() => void handleCopyCitationsPlainText(papers, 'collection')}
-                          title="Copy plain-text citations for all papers in the current view"
+                          onClick={() =>
+                            void handleCopyCitationsPlainText(
+                              visibleSelectedPapers.length > 0 ? visibleSelectedPapers : papers,
+                              'collection'
+                            )
+                          }
+                          title={
+                            visibleSelectedPapers.length > 0
+                              ? 'Copy plain-text citations for selected papers'
+                              : 'Copy plain-text citations for all papers in the current view'
+                          }
                           className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           {copiedCiteKey === 'collection' ? (
                             <>
                               <Check className="w-3.5 h-3.5 text-emerald-700" />
-                              Copied ({papers.length})
+                              Copied ({visibleSelectedPapers.length > 0 ? visibleSelectedPapers.length : papers.length})
                             </>
                           ) : (
                             <>
                               <Copy className="w-3.5 h-3.5 text-slate-500" />
-                              Cite All ({papers.length})
+                              {visibleSelectedPapers.length > 0
+                                ? `Cite Selected (${visibleSelectedPapers.length})`
+                                : `Cite All (${papers.length})`}
                             </>
                           )}
                         </button>
@@ -1494,6 +2235,23 @@ export default function App() {
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
                         >
                           Unpin
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchWorking}
+                          onClick={() => void handleBatchMarkRead(true)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-emerald-800 bg-white border border-emerald-200 hover:bg-emerald-50 disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
+                        >
+                          <BookCheck className="w-3.5 h-3.5" />
+                          Mark Read
+                        </button>
+                        <button
+                          type="button"
+                          disabled={batchWorking}
+                          onClick={() => void handleBatchMarkRead(false)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
+                        >
+                          Unread
                         </button>
 
                         {batchTagOpen ? (
@@ -1573,7 +2331,7 @@ export default function App() {
                           ) : (
                             <>
                               <Copy className="w-3.5 h-3.5" />
-                              Cite All
+                              Cite Selected ({visibleSelectedCount})
                             </>
                           )}
                         </button>
@@ -1595,6 +2353,16 @@ export default function App() {
                         >
                           <Download className="w-3.5 h-3.5" />
                           .ris
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={batchWorking}
+                          onClick={() => void handleBatchMoveToBin()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Move to Bin
                         </button>
 
                         <button
@@ -1672,6 +2440,19 @@ export default function App() {
                         return (
                           <div
                             key={paper.id}
+                            draggable
+                            onDragStart={(e) => {
+                              const ids = selectedPaperIds.has(paper.id)
+                                ? papers.filter((p) => selectedPaperIds.has(p.id)).map((p) => p.id)
+                                : [paper.id];
+                              setDragPaperIds(ids);
+                              e.dataTransfer.effectAllowed = 'copyMove';
+                              e.dataTransfer.setData('text/plain', JSON.stringify(ids));
+                            }}
+                            onDragEnd={() => {
+                              setDragPaperIds([]);
+                              setDragOverTarget(null);
+                            }}
                             onClick={() => void openPaper(paper)}
                             className={`px-6 py-3.5 cursor-pointer transition-colors flex items-start justify-between gap-4 ${
                               isChecked ? 'bg-blue-50/40 hover:bg-blue-50/70' : 'hover:bg-slate-50'
@@ -1702,8 +2483,8 @@ export default function App() {
                                   )}
                                 </div>
 
-                                {/* Zero-pill metadata line with clean typographic separators */}
-                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
+                                {/* Metadata line with styled tag chips */}
+                                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
                                   <span>{formatAuthorsSummary(paper.authors)}</span>
                                   <span className="text-slate-300" aria-hidden="true">
                                     ·
@@ -1724,8 +2505,29 @@ export default function App() {
                                       <span className="text-slate-300" aria-hidden="true">
                                         ·
                                       </span>
-                                      <span className="text-slate-500">
-                                        {paper.tags.map((t) => `#${t}`).join('  ')}
+                                      <span className="inline-flex flex-wrap items-center gap-1">
+                                        {paper.tags.map((t) => {
+                                          const style = tagStyleMap.get(t.toLowerCase());
+                                          return (
+                                            <span
+                                              key={t}
+                                              className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-black/10"
+                                              style={
+                                                style
+                                                  ? {
+                                                      backgroundColor: style.bgColor,
+                                                      color: style.textColor,
+                                                    }
+                                                  : {
+                                                      backgroundColor: '#f1f5f9',
+                                                      color: '#334155',
+                                                    }
+                                              }
+                                            >
+                                              #{t}
+                                            </span>
+                                          );
+                                        })}
                                       </span>
                                     </>
                                   )}
@@ -1738,6 +2540,21 @@ export default function App() {
                             </div>
 
                             <div className="flex items-center gap-4 text-xs text-slate-500 shrink-0 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleToggleRead(paper);
+                                }}
+                                title={paper.isRead ? 'Marked as read (click to mark unread)' : 'Mark paper as read'}
+                                className={`p-1 rounded hover:bg-slate-200/70 transition-colors cursor-pointer ${
+                                  paper.isRead
+                                    ? 'text-emerald-700'
+                                    : 'text-slate-400 hover:text-slate-700'
+                                }`}
+                              >
+                                <BookCheck className="w-3.5 h-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -1807,13 +2624,7 @@ export default function App() {
                     focusLocation={pdfFocusLocation}
                     isExpanded={readerExpanded}
                     onToggleExpand={() => setReaderExpanded((v) => !v)}
-                    onClose={() => {
-                      setSelectedPaper(null);
-                      setSelectedHighlights([]);
-                      setSelectedRatings([]);
-                      setPendingQuote(null);
-                      setReaderExpanded(false);
-                    }}
+                    onClose={closeReader}
                     onCreateHighlight={handleCreateHighlight}
                     onDeleteHighlight={handleDeleteHighlight}
                     onPinCommentToSelection={(sel) => {
@@ -1836,7 +2647,9 @@ export default function App() {
                       currentUser={currentUser}
                       userDirectory={userDirectory}
                       availableTags={availableTagNames}
+                      tagStyles={tagStyleMap}
                       templates={templates}
+                      defaultTemplateId={currentUser.defaultCitationTemplateId}
                       citationCollections={citationCollections}
                       settings={settings}
                       requestedTab={requestedTab}
@@ -1866,11 +2679,8 @@ export default function App() {
                         void api.getFacets().then(setFacets).catch(() => {});
                       }}
                       onPaperDeleted={(deletedId) => {
-                        setSelectedPaper(null);
-                        setSelectedHighlights([]);
-                        setSelectedRatings([]);
-                        setPendingQuote(null);
                         setPapers((prev) => prev.filter((p) => p.id !== deletedId));
+                        closeReader();
                         void api.getFacets().then(setFacets).catch(() => {});
                       }}
                       onCommentsChanged={setSelectedComments}
@@ -1889,6 +2699,7 @@ export default function App() {
                       }}
                       onCollectionsChanged={() => void reloadCitationCollections()}
                       onTogglePin={(p) => void handleTogglePin(p)}
+                      onToggleRead={(p) => void handleToggleRead(p)}
                       onOpenSettings={() => setNavView('settings')}
                       onNotify={notify}
                     />
@@ -1904,6 +2715,7 @@ export default function App() {
         <div className="flex-1 overflow-y-auto bg-white">
           <GoogleScholarView
             templates={templates}
+            defaultTemplateId={currentUser.defaultCitationTemplateId}
             citationCollections={citationCollections}
             onCollectionsChanged={() => void reloadCitationCollections()}
             onOpenManualUpload={() => setShowUploadModal(true)}
@@ -1916,12 +2728,36 @@ export default function App() {
         <div className="flex-1 overflow-y-auto bg-white">
           <CitationStudioView
             papers={papers}
+            selectedPaperIds={selectedPaperIds}
             templates={templates}
+            defaultTemplateId={currentUser.defaultCitationTemplateId}
             citationCollections={citationCollections}
             onCollectionsChanged={() => void reloadCitationCollections()}
             onTemplatesChanged={() => void loadWorkspaceBasics()}
             onNotify={notify}
           />
+        </div>
+      )}
+
+      {navView === 'messages' && (
+        <MessagesView
+          currentUser={currentUser}
+          directoryUsers={userDirectory}
+          messages={messages}
+          groups={groups}
+          papers={papers}
+          onRefreshMessages={loadMessages}
+          onRefreshGroups={loadGroups}
+          onOpenPaperById={(id) => void openPaperById(id)}
+          onToggleReadById={handleToggleReadById}
+          onNotifyBadges={notifyEarnedBadges}
+          onNotify={notify}
+        />
+      )}
+
+      {navView === 'badges' && (
+        <div className="flex-1 overflow-y-auto bg-white">
+          <BadgesView currentUser={currentUser} onNotify={notify} />
         </div>
       )}
 
@@ -1940,6 +2776,8 @@ export default function App() {
           <SettingsView
             currentUser={currentUser}
             settings={settings}
+            templates={templates}
+            citationCollections={citationCollections}
             onUserUpdated={(updatedUser) => {
               setCurrentUser(updatedUser);
               void loadWorkspaceBasics();
@@ -1999,7 +2837,7 @@ export default function App() {
               {citationCollections.length > 0 && (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Existing Citation Collection
+                    Existing Collection
                   </label>
                   <select
                     value={batchCollectionTargetId}
@@ -2056,6 +2894,34 @@ export default function App() {
           </form>
         </div>
       )}
+
+      {editingTag && (
+        <TagManagerModal
+          tag={editingTag}
+          onClose={() => setEditingTag(null)}
+          onSave={handleSaveTagStyle}
+        />
+      )}
+
+      <ConfirmDialog
+        open={confirmEmptyBinOpen}
+        title="Empty Bin"
+        description={`Permanently delete all ${binPapers.length} paper${binPapers.length === 1 ? '' : 's'} currently in your Bin? This removes the PDF files from disk and cannot be undone.`}
+        confirmLabel="Empty Bin"
+        busy={binWorking}
+        onCancel={() => setConfirmEmptyBinOpen(false)}
+        onConfirm={() => void handleConfirmEmptyBin()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmPermanentDeleteIds && confirmPermanentDeleteIds.length > 0)}
+        title="Delete Forever"
+        description={`Permanently delete ${confirmPermanentDeleteIds?.length || 0} paper${confirmPermanentDeleteIds?.length === 1 ? '' : 's'}? This removes the PDF file(s) from disk and cannot be undone.`}
+        confirmLabel="Delete Forever"
+        busy={binWorking}
+        onCancel={() => setConfirmPermanentDeleteIds(null)}
+        onConfirm={() => void handleConfirmPermanentDelete()}
+      />
 
       {toast && (
         <div

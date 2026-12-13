@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bookmark,
   Check,
@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import {
   downloadTextFile,
   findExportTemplate,
@@ -27,7 +28,9 @@ import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 interface CitationStudioViewProps {
   papers: PaperRecord[];
+  selectedPaperIds?: Set<string>;
   templates: CitationTemplate[];
+  defaultTemplateId?: string;
   citationCollections: CitationCollection[];
   onCollectionsChanged: () => void;
   onTemplatesChanged: () => void;
@@ -63,7 +66,9 @@ function toSafeHttpUrl(raw: string): string | null {
 
 export function CitationStudioView({
   papers,
+  selectedPaperIds,
   templates,
+  defaultTemplateId,
   citationCollections,
   onCollectionsChanged,
   onTemplatesChanged,
@@ -76,16 +81,28 @@ export function CitationStudioView({
     citationCollections[0]?.id || ''
   );
   const [collectionTemplateId, setCollectionTemplateId] = useState<string>(
-    templates[0]?.id || 'builtin-apa'
+    defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
+  const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [newCollectionName, setNewCollectionName] = useState('');
   const [newCollectionDesc, setNewCollectionDesc] = useState('');
   const [creatingCollection, setCreatingCollection] = useState(false);
 
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
-    templates[0]?.id || 'builtin-apa'
+    defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
   const [previewPaperId, setPreviewPaperId] = useState<string>(papers[0]?.id || '');
+
+  useEffect(() => {
+    if (defaultTemplateId && templates.some((t) => t.id === defaultTemplateId)) {
+      setCollectionTemplateId(defaultTemplateId);
+      setSelectedTemplateId(defaultTemplateId);
+    }
+  }, [defaultTemplateId, templates]);
+
+  useEffect(() => {
+    setSelectedItemIds(new Set());
+  }, [selectedCollectionId]);
 
   // Template creator/editor
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -119,6 +136,36 @@ export function CitationStudioView({
     () => templates.find((t) => t.id === collectionTemplateId) || templates[0],
     [templates, collectionTemplateId]
   );
+
+  const selectedCollectionItems = useMemo(() => {
+    if (!activeCollection) return [];
+    return activeCollection.items.filter((item) => selectedItemIds.has(item.id));
+  }, [activeCollection, selectedItemIds]);
+
+  const exportCollectionItems = activeCollection
+    ? selectedCollectionItems.length > 0
+      ? selectedCollectionItems
+      : activeCollection.items
+    : [];
+
+  const targetLibraryPapers = useMemo(() => {
+    if (!selectedPaperIds || selectedPaperIds.size === 0) return papers;
+    const matched = papers.filter((p) => selectedPaperIds.has(p.id));
+    return matched.length > 0 ? matched : papers;
+  }, [papers, selectedPaperIds]);
+
+  const hasLibrarySelection = Boolean(
+    selectedPaperIds && selectedPaperIds.size > 0 && papers.some((p) => selectedPaperIds.has(p.id))
+  );
+
+  function toggleCollectionItem(itemId: string) {
+    setSelectedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
+      return next;
+    });
+  }
 
   const draftTemplate: CitationTemplate = {
     id: editingId || 'draft',
@@ -162,7 +209,7 @@ export function CitationStudioView({
       setNewCollectionDesc('');
       setSelectedCollectionId(created.id);
       onCollectionsChanged();
-      onNotify(`Created citation collection "${created.name}"`);
+      onNotify(`Created collection "${created.name}"`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to create collection');
     } finally {
@@ -180,7 +227,7 @@ export function CitationStudioView({
       }
       setPendingDeleteCollection(null);
       onCollectionsChanged();
-      onNotify('Deleted citation collection');
+      onNotify('Deleted collection');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not delete collection');
     } finally {
@@ -198,24 +245,28 @@ export function CitationStudioView({
     }
   }
 
-  function handleCiteAllCollection() {
-    if (!collectionTemplate || !activeCollection || activeCollection.items.length === 0) return;
-    const text = formatCitationListPlainText(activeCollection.items, collectionTemplate);
-    void navigator.clipboard.writeText(text);
+  async function handleCiteAllCollection() {
+    if (!collectionTemplate || exportCollectionItems.length === 0) return;
+    const text = formatCitationListPlainText(exportCollectionItems, collectionTemplate);
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      onNotify('Could not copy citations to clipboard');
+      return;
+    }
     setCopiedId('collection-all');
     setTimeout(() => setCopiedId(null), 1800);
     onNotify(
-      `Copied ${activeCollection.items.length} ${activeCollection.items.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
+      `Copied ${exportCollectionItems.length} ${exportCollectionItems.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
     );
   }
 
   function handleExportCollection(ext: 'bib' | 'ris') {
-    if (!activeCollection || activeCollection.items.length === 0) return;
+    if (!activeCollection || exportCollectionItems.length === 0) return;
     const tpl = findExportTemplate(templates, ext);
-    const content = formatCitationListPlainText(activeCollection.items, tpl);
+    const content = formatCitationListPlainText(exportCollectionItems, tpl);
     const slug = activeCollection.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    downloadTextFile(`${slug || 'citation-collection'}.${ext}`, content);
-    onNotify(`Exported ${activeCollection.items.length} citation(s) to .${ext}`);
+    downloadTextFile(`${slug || 'collection'}.${ext}`, content);
+    onNotify(`Exported ${exportCollectionItems.length} citation(s) to .${ext}`);
   }
 
   async function handleSaveTemplate(e: React.FormEvent) {
@@ -265,23 +316,27 @@ export function CitationStudioView({
     }
   }
 
-  function handleCiteAllLibrary() {
-    if (!collectionTemplate || papers.length === 0) return;
-    const text = formatCitationListPlainText(papers, collectionTemplate);
-    void navigator.clipboard.writeText(text);
+  async function handleCiteAllLibrary() {
+    if (!collectionTemplate || targetLibraryPapers.length === 0) return;
+    const text = formatCitationListPlainText(targetLibraryPapers, collectionTemplate);
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      onNotify('Could not copy citations to clipboard');
+      return;
+    }
     setCopiedId('library-all');
     setTimeout(() => setCopiedId(null), 1800);
     onNotify(
-      `Copied ${papers.length} ${papers.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
+      `Copied ${targetLibraryPapers.length} ${targetLibraryPapers.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
     );
   }
 
   function handleBatchExport(ext: 'bib' | 'ris') {
-    if (papers.length === 0) return;
+    if (targetLibraryPapers.length === 0) return;
     const tpl = findExportTemplate(templates, ext);
-    const content = formatCitationListPlainText(papers, tpl);
-    downloadTextFile(`folio-library-${papers.length}-refs.${ext}`, content);
-    onNotify(`Exported ${papers.length} paper(s) to .${ext}`);
+    const content = formatCitationListPlainText(targetLibraryPapers, tpl);
+    downloadTextFile(`folio-library-${targetLibraryPapers.length}-refs.${ext}`, content);
+    onNotify(`Exported ${targetLibraryPapers.length} paper(s) to .${ext}`);
   }
 
   return (
@@ -289,11 +344,11 @@ export function CitationStudioView({
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">
-            Citations & Collections
+            Citations & My Collections
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Organize saved citation collections from Scholar searches, export bibliographies, or
-            manage custom citation templates.
+            Organize saved collections from Scholar searches, export bibliographies, or manage
+            custom citation templates.
           </p>
         </div>
 
@@ -308,7 +363,7 @@ export function CitationStudioView({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Citation Collections ({citationCollections.length})
+              My Collections ({citationCollections.length})
             </button>
             <button
               type="button"
@@ -325,8 +380,8 @@ export function CitationStudioView({
 
           <button
             type="button"
-            disabled={papers.length === 0}
-            onClick={handleCiteAllLibrary}
+            disabled={targetLibraryPapers.length === 0}
+            onClick={() => void handleCiteAllLibrary()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             {copiedId === 'library-all' ? (
@@ -334,25 +389,31 @@ export function CitationStudioView({
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
-            {copiedId === 'library-all' ? 'Copied' : `Cite All (${papers.length})`}
+            {copiedId === 'library-all'
+              ? 'Copied'
+              : hasLibrarySelection
+                ? `Cite Selected (${targetLibraryPapers.length})`
+                : `Cite All (${targetLibraryPapers.length})`}
           </button>
           <button
             type="button"
-            disabled={papers.length === 0}
+            disabled={targetLibraryPapers.length === 0}
             onClick={() => handleBatchExport('bib')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Export Library .bib ({papers.length})
+            {hasLibrarySelection
+              ? `Export Selected .bib (${targetLibraryPapers.length})`
+              : `Export Library .bib (${targetLibraryPapers.length})`}
           </button>
           <button
             type="button"
-            disabled={papers.length === 0}
+            disabled={targetLibraryPapers.length === 0}
             onClick={() => handleBatchExport('ris')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Export Library .ris
+            {hasLibrarySelection ? 'Export Selected .ris' : 'Export Library .ris'}
           </button>
         </div>
       </div>
@@ -364,7 +425,7 @@ export function CitationStudioView({
             <div className="border border-slate-200 rounded-xl bg-white overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
                 <h2 className="text-xs font-semibold text-slate-800 uppercase tracking-wide">
-                  Your Collections
+                  My Collections
                 </h2>
                 <span className="font-mono text-xs tabular-nums text-slate-500">
                   {citationCollections.length}
@@ -373,8 +434,8 @@ export function CitationStudioView({
 
               {citationCollections.length === 0 ? (
                 <div className="p-5 text-xs text-slate-500 text-center">
-                  No citation collections yet. Create one below or save citations directly from the
-                  Scholar tab.
+                  No collections yet. Create one below or save citations directly from the Scholar
+                  tab.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200">
@@ -426,7 +487,7 @@ export function CitationStudioView({
               className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3"
             >
               <h3 className="font-display text-sm font-semibold text-slate-900">
-                New Citation Collection
+                New Collection
               </h3>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Name</label>
@@ -503,8 +564,8 @@ export function CitationStudioView({
                     </select>
                     <button
                       type="button"
-                      disabled={activeCollection.items.length === 0}
-                      onClick={handleCiteAllCollection}
+                      disabled={exportCollectionItems.length === 0}
+                      onClick={() => void handleCiteAllCollection()}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {copiedId === 'collection-all' ? (
@@ -512,11 +573,15 @@ export function CitationStudioView({
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
                       )}
-                      {copiedId === 'collection-all' ? 'Copied' : 'Cite All'}
+                      {copiedId === 'collection-all'
+                        ? 'Copied'
+                        : selectedCollectionItems.length > 0
+                          ? `Cite Selected (${selectedCollectionItems.length})`
+                          : `Cite All (${activeCollection.items.length})`}
                     </button>
                     <button
                       type="button"
-                      disabled={activeCollection.items.length === 0}
+                      disabled={exportCollectionItems.length === 0}
                       onClick={() => handleExportCollection('bib')}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md cursor-pointer"
                     >
@@ -525,7 +590,7 @@ export function CitationStudioView({
                     </button>
                     <button
                       type="button"
-                      disabled={activeCollection.items.length === 0}
+                      disabled={exportCollectionItems.length === 0}
                       onClick={() => handleExportCollection('ris')}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-md cursor-pointer"
                     >
@@ -547,31 +612,41 @@ export function CitationStudioView({
                         ? formatPaperCitation(item, collectionTemplate)
                         : item.title;
                       const safeUrl = toSafeHttpUrl(item.landingUrl);
+                      const isChecked = selectedItemIds.has(item.id);
                       return (
-                        <div key={item.id} className="p-4 space-y-2">
+                        <div key={item.id} className={`p-4 space-y-2 ${isChecked ? 'bg-blue-50/40' : ''}`}>
                           <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0">
-                              <div className="text-sm font-semibold text-slate-900 leading-snug">
-                                {item.title}
-                              </div>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
-                                <span>{formatAuthorsSummary(item.authors)}</span>
-                                {item.year && (
-                                  <>
-                                    <span className="text-slate-300" aria-hidden="true">
-                                      ·
-                                    </span>
-                                    <span className="font-mono tabular-nums">{item.year}</span>
-                                  </>
-                                )}
-                                {item.venue && (
-                                  <>
-                                    <span className="text-slate-300" aria-hidden="true">
-                                      ·
-                                    </span>
-                                    <span>{item.venue}</span>
-                                  </>
-                                )}
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                aria-label={`Select ${item.title}`}
+                                onChange={() => toggleCollectionItem(item.id)}
+                                className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-sm font-semibold text-slate-900 leading-snug">
+                                  {item.title}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                                  <span>{formatAuthorsSummary(item.authors)}</span>
+                                  {item.year && (
+                                    <>
+                                      <span className="text-slate-300" aria-hidden="true">
+                                        ·
+                                      </span>
+                                      <span className="font-mono tabular-nums">{item.year}</span>
+                                    </>
+                                  )}
+                                  {item.venue && (
+                                    <>
+                                      <span className="text-slate-300" aria-hidden="true">
+                                        ·
+                                      </span>
+                                      <span>{item.venue}</span>
+                                    </>
+                                  )}
+                                </div>
                               </div>
                             </div>
 
@@ -590,9 +665,14 @@ export function CitationStudioView({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  void navigator.clipboard.writeText(formatted);
-                                  setCopiedId(item.id);
-                                  setTimeout(() => setCopiedId(null), 1500);
+                                  void copyTextToClipboard(formatted).then((ok) => {
+                                    if (ok) {
+                                      setCopiedId(item.id);
+                                      setTimeout(() => setCopiedId(null), 1500);
+                                    } else {
+                                      onNotify('Could not copy citation to clipboard');
+                                    }
+                                  });
                                 }}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
                               >
@@ -671,9 +751,14 @@ export function CitationStudioView({
                           <button
                             type="button"
                             onClick={() => {
-                              void navigator.clipboard.writeText(previewText);
-                              setCopiedId(t.id);
-                              setTimeout(() => setCopiedId(null), 1500);
+                              void copyTextToClipboard(previewText).then((ok) => {
+                                if (ok) {
+                                  setCopiedId(t.id);
+                                  setTimeout(() => setCopiedId(null), 1500);
+                                } else {
+                                  onNotify('Could not copy citation to clipboard');
+                                }
+                              });
                             }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded cursor-pointer"
                           >
@@ -850,7 +935,7 @@ export function CitationStudioView({
 
       <ConfirmDialog
         open={Boolean(pendingDeleteCollection)}
-        title="Delete Citation Collection"
+        title="Delete Collection"
         description={
           pendingDeleteCollection
             ? `Delete "${pendingDeleteCollection.name}" and its ${pendingDeleteCollection.items.length} saved citation${pendingDeleteCollection.items.length === 1 ? '' : 's'}? This does not affect any PDFs in your library.`

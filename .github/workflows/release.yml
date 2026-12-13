@@ -1,0 +1,74 @@
+name: Release Folio
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Compute iteration version
+        id: ver
+        run: node scripts/compute-version.mjs --github-output
+
+      - name: Install dependencies and verify build
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm run build
+
+      - name: Create Git tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.version }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+          ITERATION: ${{ steps.ver.outputs.iteration }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; skipping."
+            exit 0
+          fi
+
+          PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git tag -a "$TAG" -m "Release $TAG (iteration $ITERATION)"
+            git push origin "$TAG"
+          fi
+
+          EXTRA_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_FLAG="--prerelease"
+          fi
+
+          if [ -n "$PREV_TAG" ]; then
+            gh release create "$TAG" \
+              --title "Folio $TAG" \
+              --notes-start-tag "$PREV_TAG" \
+              --generate-notes \
+              $EXTRA_FLAG
+          else
+            gh release create "$TAG" \
+              --title "Folio $TAG" \
+              --generate-notes \
+              $EXTRA_FLAG
+          fi

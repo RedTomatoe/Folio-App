@@ -4,13 +4,41 @@ import fs from 'fs';
 import path from 'path';
 import { ensureDirectories } from './server/config.ts';
 import { db } from './server/db.ts';
-import { scanInboxNow, startInboxWatcher, stopInboxWatcher } from './server/ingest.ts';
+import {
+  migrateRootPapersToUserSubfolders,
+  purgeExpiredBinPapers,
+  scanInboxNow,
+  startInboxWatcher,
+  stopInboxWatcher,
+} from './server/ingest.ts';
 import { createApiRouter } from './server/routes.ts';
 
 dotenv.config();
 
 async function bootstrap() {
   ensureDirectories();
+
+  try {
+    const migrated = migrateRootPapersToUserSubfolders();
+    if (migrated > 0) {
+      console.log(`Migrated ${migrated} library PDF(s) into per-user subfolders.`);
+    }
+    const purged = purgeExpiredBinPapers(30);
+    if (purged > 0) {
+      console.log(`Purged ${purged} expired Bin item(s) older than 30 days.`);
+    }
+  } catch (err) {
+    console.warn('Startup maintenance warning:', err instanceof Error ? err.message : err);
+  }
+
+  const binPurgeTimer = setInterval(() => {
+    try {
+      purgeExpiredBinPapers(30);
+    } catch {
+      // Ignore periodic bin purge errors
+    }
+  }, 6 * 60 * 60 * 1000);
+  binPurgeTimer.unref();
 
   const app = express();
   app.use(express.json({ limit: '4mb' }));
@@ -66,6 +94,7 @@ async function bootstrap() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down Folio server...`);
+    clearInterval(binPurgeTimer);
     stopInboxWatcher();
     server.close(() => {
       try {

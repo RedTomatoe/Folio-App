@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AtSign,
+  BookCheck,
   BookmarkPlus,
   Check,
   CloudUpload,
@@ -22,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import {
   buildCiteKey,
   downloadTextFile,
@@ -47,6 +49,7 @@ import type {
   PaperVisibility,
   PdfHighlight,
   SharePermission,
+  TagItem,
   UserPublic,
 } from '../types/folio.ts';
 
@@ -59,7 +62,9 @@ interface PaperInspectorProps {
   currentUser: UserPublic;
   userDirectory: UserPublic[];
   availableTags: string[];
+  tagStyles?: Map<string, TagItem>;
   templates: CitationTemplate[];
+  defaultTemplateId?: string;
   citationCollections: CitationCollection[];
   settings: LibrarySettings | null;
   requestedTab?: { tab: InspectorTab; nonce: number } | null;
@@ -69,6 +74,7 @@ interface PaperInspectorProps {
   onCommentDeletedCleanup?: (commentId: string) => void;
   onJumpToPdfQuote?: (pageNumber: number, commentId?: string) => void;
   onTogglePin?: (paper: PaperRecord) => void;
+  onToggleRead?: (paper: PaperRecord) => void;
   onPaperUpdated: (updated: PaperRecord) => void;
   onPaperDeleted: (paperId: string) => void;
   onCommentsChanged: (comments: PaperComment[]) => void;
@@ -85,7 +91,9 @@ export function PaperInspector({
   currentUser,
   userDirectory,
   availableTags,
+  tagStyles,
   templates,
+  defaultTemplateId,
   citationCollections,
   settings,
   requestedTab,
@@ -95,6 +103,7 @@ export function PaperInspector({
   onCommentDeletedCleanup,
   onJumpToPdfQuote,
   onTogglePin,
+  onToggleRead,
   onPaperUpdated,
   onPaperDeleted,
   onCommentsChanged,
@@ -164,7 +173,7 @@ export function PaperInspector({
 
   // Citation state
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
-    templates[0]?.id || 'builtin-apa'
+    defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
   const [etAlOverride, setEtAlOverride] = useState<number>(3);
   const [copiedCite, setCopiedCite] = useState(false);
@@ -219,6 +228,12 @@ export function PaperInspector({
   }, [paper]);
 
   useEffect(() => {
+    if (defaultTemplateId && templates.some((t) => t.id === defaultTemplateId)) {
+      setSelectedTemplateId(defaultTemplateId);
+    }
+  }, [defaultTemplateId, templates]);
+
+  useEffect(() => {
     const activeTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
     if (activeTpl) {
       setSelectedTemplateId(activeTpl.id);
@@ -226,7 +241,7 @@ export function PaperInspector({
     }
   }, [templates, selectedTemplateId]);
 
-  const isOwnerOrAdmin = currentUser.role === 'admin' || paper.ownerId === currentUser.id;
+  const isOwner = paper.ownerId === currentUser.id;
   const canEdit = paper.canEdit;
 
   const activeTemplate = useMemo(
@@ -299,15 +314,15 @@ export function PaperInspector({
   }
 
   async function handleDeletePaper() {
-    if (!isOwnerOrAdmin) return;
+    if (!isOwner) return;
     setDeletingPaper(true);
     try {
       await api.deletePaper(paper.id);
       setConfirmDeleteOpen(false);
       onPaperDeleted(paper.id);
-      onNotify('Paper removed from library and disk');
+      onNotify('Paper moved to Bin (retained for 30 days)');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Delete failed');
+      onNotify(err instanceof Error ? err.message : 'Could not move paper to Bin');
     } finally {
       setDeletingPaper(false);
     }
@@ -427,7 +442,7 @@ export function PaperInspector({
     nextShares: Array<{ userId: string; permission: SharePermission }>,
     toastMessage = 'Sharing permissions updated'
   ) {
-    if (!isOwnerOrAdmin) return;
+    if (!isOwner) return;
     setSavingShares(true);
     setVisibility(nextVisibility);
     setShares(nextShares);
@@ -445,7 +460,7 @@ export function PaperInspector({
   }
 
   async function addShareRecipient() {
-    if (!selectedShareUserId || !isOwnerOrAdmin) return;
+    if (!selectedShareUserId || !isOwner) return;
     const targetUser = userDirectory.find((u) => u.id === selectedShareUserId);
     const nextShares = [
       ...shares.filter((s) => s.userId !== selectedShareUserId),
@@ -460,9 +475,13 @@ export function PaperInspector({
     );
   }
 
-  function handleCopyCitation() {
+  async function handleCopyCitation() {
     if (!formattedCitation) return;
-    void navigator.clipboard.writeText(formattedCitation);
+    const ok = await copyTextToClipboard(formattedCitation);
+    if (!ok) {
+      onNotify('Could not copy citation to clipboard');
+      return;
+    }
     setCopiedCite(true);
     setTimeout(() => setCopiedCite(false), 1800);
   }
@@ -488,7 +507,7 @@ export function PaperInspector({
         colName = created.name;
       }
       if (!colId) {
-        onNotify('Select or create a citation collection first');
+        onNotify('Select or create a collection first');
         return;
       }
       await api.addCitationCollectionItem(colId, {
@@ -623,21 +642,38 @@ export function PaperInspector({
           <h2 className="font-display text-base font-semibold text-slate-900 leading-snug">
             {paper.title}
           </h2>
-          {onTogglePin && (
-            <button
-              type="button"
-              onClick={() => onTogglePin(paper)}
-              title={paper.isPinned ? 'Unpin from favourites' : 'Pin to favourites'}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                paper.isPinned
-                  ? 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
-                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <Pin className={`w-3.5 h-3.5 ${paper.isPinned ? 'fill-blue-900' : ''}`} />
-              {paper.isPinned ? 'Pinned' : 'Pin'}
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onToggleRead && (
+              <button
+                type="button"
+                onClick={() => onToggleRead(paper)}
+                title={paper.isRead ? 'Mark as unread' : 'Mark paper as read'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  paper.isRead
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <BookCheck className="w-3.5 h-3.5" />
+                {paper.isRead ? 'Read' : 'Mark Read'}
+              </button>
+            )}
+            {onTogglePin && (
+              <button
+                type="button"
+                onClick={() => onTogglePin(paper)}
+                title={paper.isPinned ? 'Unpin from favourites' : 'Pin to favourites'}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  paper.isPinned
+                    ? 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <Pin className={`w-3.5 h-3.5 ${paper.isPinned ? 'fill-blue-900' : ''}`} />
+                {paper.isPinned ? 'Pinned' : 'Pin'}
+              </button>
+            )}
+          </div>
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
           <span>Owner: @{paper.ownerUsername}</span>
@@ -962,16 +998,16 @@ export function PaperInspector({
               </div>
             </div>
 
-            {(canEdit || isOwnerOrAdmin) && (
+            {(canEdit || isOwner) && (
               <div className="flex items-center justify-between pt-2">
-                {isOwnerOrAdmin ? (
+                {isOwner ? (
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteOpen(true)}
                     className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 rounded-md transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    Delete PDF
+                    Move to Bin
                   </button>
                 ) : (
                   <span />
@@ -997,31 +1033,37 @@ export function PaperInspector({
               <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide mb-2">
                 Searchable Tags
               </h3>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-3 text-xs text-slate-700">
+              <div className="flex flex-wrap items-center gap-1.5 mb-3 text-xs">
                 {paper.tags.length === 0 ? (
                   <span className="text-slate-400">No tags assigned yet</span>
                 ) : (
-                  paper.tags.map((tag, idx) => (
-                    <span key={tag} className="inline-flex items-center gap-1">
-                      {idx > 0 && (
-                        <span className="text-slate-300 mr-1" aria-hidden="true">
-                          ·
-                        </span>
-                      )}
-                      <span className="font-medium text-slate-800">#{tag}</span>
-                      {canEdit && (
-                        <button
-                          type="button"
-                          disabled={savingTags}
-                          onClick={() => handleRemoveTag(tag)}
-                          title={`Remove tag ${tag}`}
-                          className="text-slate-400 hover:text-red-700 cursor-pointer"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  ))
+                  paper.tags.map((tag) => {
+                    const style = tagStyles?.get(tag.toLowerCase());
+                    return (
+                      <span
+                        key={tag}
+                        className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium border border-black/10"
+                        style={
+                          style
+                            ? { backgroundColor: style.bgColor, color: style.textColor }
+                            : { backgroundColor: '#f1f5f9', color: '#334155' }
+                        }
+                      >
+                        <span>#{tag}</span>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            disabled={savingTags}
+                            onClick={() => handleRemoveTag(tag)}
+                            title={`Remove tag ${tag}`}
+                            className="opacity-70 hover:opacity-100 cursor-pointer leading-none ml-0.5"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })
                 )}
               </div>
 
@@ -1478,7 +1520,7 @@ export function PaperInspector({
                     {
                       val: 'private',
                       title: 'Private',
-                      desc: 'Only the owner and administrators (plus anyone @mentioned in a comment)',
+                      desc: 'Only the owner (plus anyone @mentioned in a comment)',
                     },
                     {
                       val: 'restricted',
@@ -1495,7 +1537,7 @@ export function PaperInspector({
                   <label
                     key={opt.val}
                     className={`flex items-start gap-2.5 p-3 border rounded-lg transition-colors ${
-                      isOwnerOrAdmin ? 'cursor-pointer' : 'cursor-default opacity-85'
+                      isOwner ? 'cursor-pointer' : 'cursor-default opacity-85'
                     } ${
                       visibility === opt.val
                         ? 'border-blue-900 bg-slate-50'
@@ -1505,7 +1547,7 @@ export function PaperInspector({
                     <input
                       type="radio"
                       name="visibility"
-                      disabled={!isOwnerOrAdmin || savingShares}
+                      disabled={!isOwner || savingShares}
                       checked={visibility === opt.val}
                       onChange={() => {
                         const nextShares = opt.val === 'private' ? [] : shares;
@@ -1530,7 +1572,7 @@ export function PaperInspector({
               </div>
             </div>
 
-            {isOwnerOrAdmin && (
+            {isOwner && (
               <div className="pt-4 border-t border-slate-200 space-y-3">
                 <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
                   Grant User Access
@@ -1634,7 +1676,7 @@ export function PaperInspector({
                           <span className="font-mono text-slate-400 truncate">@{username}</span>
                         )}
                       </div>
-                      {isOwnerOrAdmin ? (
+                      {isOwner ? (
                         <div className="flex items-center gap-3 shrink-0">
                           <select
                             value={s.permission}
@@ -1808,9 +1850,9 @@ export function PaperInspector({
 
       <ConfirmDialog
         open={confirmDeleteOpen}
-        title="Delete Paper PDF"
-        description={`Delete "${paper.title}"? This removes the PDF file from disk along with its highlights, ratings, and comments.`}
-        confirmLabel="Delete PDF"
+        title="Move Paper to Bin"
+        description={`Move "${paper.title}" to the Bin? Deleted papers remain recoverable for 30 days before permanent removal.`}
+        confirmLabel="Move to Bin"
         busy={deletingPaper}
         onCancel={() => setConfirmDeleteOpen(false)}
         onConfirm={() => void handleDeletePaper()}
@@ -1830,7 +1872,7 @@ export function PaperInspector({
               <div className="flex items-center gap-2">
                 <FolderPlus className="w-4 h-4 text-blue-900" />
                 <h2 className="font-display text-base font-semibold text-slate-900">
-                  Add Paper to Citation Collection
+                  Add Paper to Collection
                 </h2>
               </div>
               <button
@@ -1854,7 +1896,7 @@ export function PaperInspector({
               {citationCollections.length > 0 && (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Existing Citation Collection
+                    Existing Collection
                   </label>
                   <select
                     value={targetCollectionId}

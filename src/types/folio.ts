@@ -1,9 +1,29 @@
 export type UserRole = 'admin' | 'member';
 
+export type AcademicAvatarId =
+  | 'atom'
+  | 'microscope'
+  | 'dna'
+  | 'telescope'
+  | 'flask'
+  | 'compass'
+  | 'manuscript'
+  | 'circuit';
+
 export interface Author {
   first: string;
   last: string;
 }
+
+export type FolderStructure =
+  | 'year_author_title'
+  | 'author_year_title'
+  | 'flat_author_year_title';
+
+export type NamingPattern =
+  | 'author_year_title'
+  | 'year_author_title'
+  | 'author_paren_year_title';
 
 export interface UserPublic {
   id: string;
@@ -14,6 +34,19 @@ export interface UserPublic {
   isActive: boolean;
   createdAt: string;
   paperCount?: number;
+  avatarId: AcademicAvatarId;
+  defaultCitationTemplateId: string;
+  defaultCollection: string;
+  folderStructure: FolderStructure;
+  namingPattern: NamingPattern;
+}
+
+export interface TagItem {
+  id: string;
+  name: string;
+  bgColor: string;
+  textColor: string;
+  count?: number;
 }
 
 export type PaperVisibility = 'private' | 'shared_all' | 'restricted';
@@ -134,8 +167,16 @@ export interface PaperRecord {
   myDriveLink?: PaperDriveLink | null;
   isPinned: boolean;
   pinnedAt?: string | null;
+  isRead: boolean;
+  readAt?: string | null;
+  deletedAt?: string | null;
   addedAt: string;
   updatedAt: string;
+}
+
+export interface BinPaperRecord extends PaperRecord {
+  deletedAt: string;
+  daysRemaining: number;
 }
 
 export interface UserDriveSettings {
@@ -194,16 +235,6 @@ export interface CitationTemplate {
   createdAt: string;
 }
 
-export type FolderStructure =
-  | 'year_author_title'
-  | 'author_year_title'
-  | 'flat_author_year_title';
-
-export type NamingPattern =
-  | 'author_year_title'
-  | 'year_author_title'
-  | 'author_paren_year_title';
-
 export interface LibrarySettings {
   folderStructure: FolderStructure;
   namingPattern: NamingPattern;
@@ -230,7 +261,7 @@ export interface AuthStatusResponse {
   user: UserPublic | null;
 }
 
-export type NotificationType = 'paper_shared' | 'comment_mention';
+export type NotificationType = 'paper_shared' | 'comment_mention' | 'group_reading_now';
 
 export interface NotificationItem {
   id: string;
@@ -245,6 +276,24 @@ export interface NotificationItem {
   isRead: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UserMessage {
+  id: string;
+  threadId: string;
+  senderId: string;
+  senderUsername: string;
+  senderDisplayName: string;
+  senderAvatarId: AcademicAvatarId;
+  recipientId: string;
+  recipientUsername: string;
+  recipientDisplayName: string;
+  recipientAvatarId: AcademicAvatarId;
+  subject: string;
+  body: string;
+  isRead: boolean;
+  createdAt: string;
+  readAt: string | null;
 }
 
 export interface CitationSource {
@@ -303,3 +352,133 @@ export interface CitationCollection {
   items: CitationCollectionItem[];
 }
 
+export interface GroupReadingNowPaper {
+  id: string;
+  title: string;
+  authors: Author[];
+  year: number | null;
+  venue: string;
+  note: string;
+  setByUsername: string;
+  setByDisplayName: string;
+  setAt: string;
+  isRead: boolean;
+}
+
+export interface GroupMemberSummary {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarId: AcademicAvatarId;
+  role: 'admin' | 'member';
+  addedAt: string;
+}
+
+export interface GroupBoard {
+  id: string;
+  name: string;
+  description: string;
+  isAllMembers: boolean;
+  createdByUserId: string | null;
+  members: GroupMemberSummary[];
+  memberCount: number;
+  readingNow: GroupReadingNowPaper | null;
+  messageCount: number;
+  lastMessageAt: string | null;
+  unreadCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GroupMessage {
+  id: string;
+  groupId: string;
+  authorId: string;
+  authorUsername: string;
+  authorDisplayName: string;
+  authorAvatarId: AcademicAvatarId;
+  authorRole: UserRole;
+  body: string;
+  isAnnouncement: boolean;
+  createdAt: string;
+}
+
+export type BadgeCategory = 'annual_reading' | 'collection' | 'tags' | 'engagement';
+export type BadgeMetric =
+  | 'papers_read_year'
+  | 'papers_collected'
+  | 'distinct_tags'
+  | 'papers_rated_or_commented'
+  | 'group_messages';
+export type BadgeTier = 'bronze' | 'silver' | 'gold' | 'platinum';
+export type BadgeIconKey =
+  | 'book'
+  | 'flame'
+  | 'award'
+  | 'library'
+  | 'tag'
+  | 'compass'
+  | 'sparkles'
+  | 'message';
+
+export interface BadgeDefinition {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  category: BadgeCategory;
+  metric: BadgeMetric;
+  threshold: number;
+  tier: BadgeTier;
+  iconKey: BadgeIconKey;
+  colorHex: string;
+  isYearly: boolean;
+  isEnabled: boolean;
+  sortOrder: number;
+  earnedCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserEarnedBadge {
+  id: string;
+  badgeId: string;
+  awardYear: number;
+  progressValue: number;
+  earnedAt: string;
+  badge: BadgeDefinition;
+}
+
+export interface UserBadgeProgressItem {
+  badge: BadgeDefinition;
+  awardYear: number;
+  earned: boolean;
+  earnedAt: string | null;
+  currentValue: number;
+  threshold: number;
+  percent: number;
+}
+
+export interface UserBadgesSummary {
+  selectedYear: number;
+  availableYears: number[];
+  stats: {
+    papersReadThisYear: number;
+    papersReadAllTime: number;
+    papersCollected: number;
+    distinctTags: number;
+    papersRatedOrCommented: number;
+    groupMessages: number;
+  };
+  yearlyBreakdown: Array<{ year: number; count: number }>;
+  items: UserBadgeProgressItem[];
+  earnedBadges: UserEarnedBadge[];
+}
+
+export interface AppVersionInfo {
+  version: string;
+  baseVersion: string;
+  channel: string;
+  iteration: number;
+  commit?: string;
+}

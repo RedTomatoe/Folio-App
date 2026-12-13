@@ -8,6 +8,7 @@ import {
   Copy,
   Folder,
   FolderSync,
+  GitBranch,
   HardDrive,
   KeyRound,
   RefreshCw,
@@ -23,7 +24,19 @@ import {
   signOutGoogleDrive,
   useGoogleDriveAuth,
 } from '../lib/googleDriveAuth.tsx';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
+import {
+  APP_BASE_VERSION,
+  APP_CHANNEL,
+  APP_ITERATION,
+  APP_VERSION,
+} from '../generated/appVersion.ts';
+import { ACADEMIC_AVATAR_OPTIONS, AcademicAvatar } from './AcademicAvatar.tsx';
 import type {
+  AcademicAvatarId,
+  AppVersionInfo,
+  CitationCollection,
+  CitationTemplate,
   DriveFolderItem,
   FolderStructure,
   IngestLogEntry,
@@ -37,6 +50,8 @@ import type {
 interface SettingsViewProps {
   currentUser: UserPublic;
   settings: LibrarySettings | null;
+  templates: CitationTemplate[];
+  citationCollections: CitationCollection[];
   onUserUpdated: (user: UserPublic) => void;
   onSettingsUpdated: (s: LibrarySettings) => void;
   onLibraryChanged: () => void;
@@ -46,14 +61,33 @@ interface SettingsViewProps {
 export function SettingsView({
   currentUser,
   settings,
+  templates,
+  citationCollections,
   onUserUpdated,
   onSettingsUpdated,
   onLibraryChanged,
   onNotify,
 }: SettingsViewProps) {
-  // My Profile state
+  // My Profile & Preferences state
   const [profileName, setProfileName] = useState(currentUser.displayName);
+  const [profileUsername, setProfileUsername] = useState(currentUser.username);
   const [profileEmail, setProfileEmail] = useState(currentUser.email || '');
+  const [profileAvatarId, setProfileAvatarId] = useState<AcademicAvatarId>(
+    currentUser.avatarId || 'atom'
+  );
+  const [defaultCitationTemplateId, setDefaultCitationTemplateId] = useState(
+    currentUser.defaultCitationTemplateId || 'builtin-apa'
+  );
+  const [defaultCollection, setDefaultCollection] = useState(
+    currentUser.defaultCollection || 'all'
+  );
+  const [myFolderStructure, setMyFolderStructure] = useState<FolderStructure>(
+    currentUser.folderStructure || 'flat_author_year_title'
+  );
+  const [myNamingPattern, setMyNamingPattern] = useState<NamingPattern>(
+    currentUser.namingPattern || 'author_year_title'
+  );
+  const [reorganizeMyExisting, setReorganizeMyExisting] = useState(true);
   const [savingProfile, setSavingProfile] = useState(false);
 
   // Per-User Google Drive state
@@ -109,10 +143,17 @@ export function SettingsView({
   const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(null);
   const [generatingKey, setGeneratingKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
+  const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
 
   useEffect(() => {
     setProfileName(currentUser.displayName);
+    setProfileUsername(currentUser.username);
     setProfileEmail(currentUser.email || '');
+    setProfileAvatarId(currentUser.avatarId || 'atom');
+    setDefaultCitationTemplateId(currentUser.defaultCitationTemplateId || 'builtin-apa');
+    setDefaultCollection(currentUser.defaultCollection || 'all');
+    setMyFolderStructure(currentUser.folderStructure || 'flat_author_year_title');
+    setMyNamingPattern(currentUser.namingPattern || 'author_year_title');
   }, [currentUser]);
 
   useEffect(() => {
@@ -148,6 +189,7 @@ export function SettingsView({
   useEffect(() => {
     void loadLogs();
     void loadDriveSettings();
+    void api.getVersion().then(setVersionInfo).catch(() => {});
   }, []);
 
   async function handleSaveProfile(e: React.FormEvent) {
@@ -155,11 +197,23 @@ export function SettingsView({
     setSavingProfile(true);
     try {
       const updated = await api.updateProfile({
+        username: profileUsername,
         displayName: profileName,
         email: profileEmail,
+        avatarId: profileAvatarId,
+        defaultCitationTemplateId,
+        defaultCollection,
+        folderStructure: myFolderStructure,
+        namingPattern: myNamingPattern,
+        reorganizeExisting: reorganizeMyExisting,
       });
       onUserUpdated(updated);
-      onNotify('Profile information updated');
+      if (updated.movedCount && updated.movedCount > 0) {
+        onLibraryChanged();
+        onNotify(`Profile updated and moved ${updated.movedCount} PDF(s) into @${updated.username}`);
+      } else {
+        onNotify('Profile and preferences saved');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to update profile');
     } finally {
@@ -396,22 +450,58 @@ export function SettingsView({
         </p>
       </div>
 
-      {/* Personal Profile Info */}
+      {/* Personal Profile, Avatar & Preferences */}
       <form
         onSubmit={handleSaveProfile}
-        className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+        className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
       >
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <UserIcon className="w-4 h-4 text-blue-900" />
-            <h2 className="font-display text-base font-semibold text-slate-900">
-              My Profile & Recovery Email
-            </h2>
+        <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
+          <div className="flex items-center gap-3">
+            <AcademicAvatar avatarId={profileAvatarId} size="md" />
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                My Profile, Preferences & Personal Folder
+              </h2>
+              <p className="text-xs text-slate-500">
+                Customize your researcher profile, default citation style, landing view, and
+                personal PDF subfolder layout.
+              </p>
+            </div>
           </div>
-          <span className="font-mono text-xs text-slate-500">@{currentUser.username}</span>
+          <span className="font-mono text-xs text-slate-500">@{profileUsername || currentUser.username}</span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        {/* Academic / Science Profile Picture Picker */}
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-2">
+            Profile Picture (Curated Academic & Science Themes)
+          </label>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {ACADEMIC_AVATAR_OPTIONS.map((opt) => {
+              const selected = profileAvatarId === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setProfileAvatarId(opt.id)}
+                  className={`flex items-center gap-2.5 p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                    selected
+                      ? 'border-blue-900 bg-blue-50/50 ring-1 ring-blue-900'
+                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  <AcademicAvatar avatarId={opt.id} size="sm" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-slate-900 truncate">{opt.label}</div>
+                    <div className="text-[11px] text-slate-500 truncate">{opt.discipline}</div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
             <input
@@ -425,7 +515,26 @@ export function SettingsView({
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              Email Address (used for sign-in & password recovery)
+              @username Handle
+            </label>
+            <div className="relative">
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono text-slate-400">
+                @
+              </span>
+              <input
+                type="text"
+                required
+                minLength={3}
+                maxLength={32}
+                value={profileUsername}
+                onChange={(e) => setProfileUsername(e.target.value.replace(/^@+/, '').toLowerCase())}
+                className="w-full pl-7 pr-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Email Address (sign-in & recovery)
             </label>
             <input
               type="email"
@@ -437,6 +546,118 @@ export function SettingsView({
           </div>
         </div>
 
+        {/* Default Citation Format & Default Startup Collection */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Default Citation Format
+            </label>
+            <select
+              value={defaultCitationTemplateId}
+              onChange={(e) => setDefaultCitationTemplateId(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+            >
+              {templates
+                .filter((t) => t.authorStyle !== 'bibtex' && t.authorStyle !== 'ris')
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} {t.isBuiltIn ? '' : '(Custom)'}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Default Collection on Open
+            </label>
+            <select
+              value={defaultCollection}
+              onChange={(e) => setDefaultCollection(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+            >
+              <option value="all">All Accessible Papers</option>
+              <option value="mine">My Library</option>
+              <option value="favourites">Favourites</option>
+              <option value="read">Read Papers</option>
+              <option value="shared">Shared With Me</option>
+              <option value="mentions">@Mentions</option>
+              <option value="review">Needs Review</option>
+              <option value="bin">Bin (Deleted Papers)</option>
+              {citationCollections.length > 0 && (
+                <optgroup label="My Collections">
+                  {citationCollections.map((col) => (
+                    <option key={col.id} value={`collection:${col.id}`}>
+                      My Collection: {col.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Workspace Views">
+                <option value="scholar">Scholar Search</option>
+                <option value="citations">Citations &amp; My Collections</option>
+                <option value="messages">Group Boards &amp; Messages</option>
+                <option value="badges">Reading Progress &amp; Badges</option>
+              </optgroup>
+            </select>
+          </div>
+        </div>
+
+        {/* Personal Subfolder Structure inside <library>/<username>/ */}
+        <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+          <div>
+            <div className="text-xs font-semibold text-slate-900">
+              Personal Storage Subfolder Layout
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Your PDFs are isolated under{' '}
+              <code className="font-mono text-slate-700">
+                {profileUsername || currentUser.username}/
+              </code>
+              . Choose how folders and filenames are structured inside your personal directory.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Directory Hierarchy inside @{profileUsername || currentUser.username}/
+              </label>
+              <select
+                value={myFolderStructure}
+                onChange={(e) => setMyFolderStructure(e.target.value as FolderStructure)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+              >
+                <option value="flat_author_year_title">Single User Folder (no nested subfolders)</option>
+                <option value="year_author_title">By Year Subfolder (2024 / Author - Year - Title.pdf)</option>
+                <option value="author_year_title">By First Author Subfolder (Vaswani / Author - Year - Title.pdf)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Filename Template
+              </label>
+              <select
+                value={myNamingPattern}
+                onChange={(e) => setMyNamingPattern(e.target.value as NamingPattern)}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+              >
+                <option value="author_year_title">Author - Year - Title.pdf</option>
+                <option value="year_author_title">Year - Author - Title.pdf</option>
+                <option value="author_paren_year_title">Author (Year) Title.pdf</option>
+              </select>
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={reorganizeMyExisting}
+              onChange={(e) => setReorganizeMyExisting(e.target.checked)}
+              className="rounded border-slate-300 text-blue-900"
+            />
+            <span>Move and rename my existing PDFs on disk when saving changes</span>
+          </label>
+        </div>
+
         <div className="flex justify-end">
           <button
             type="submit"
@@ -444,7 +665,7 @@ export function SettingsView({
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-md cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
-            {savingProfile ? 'Saving...' : 'Save Profile'}
+            {savingProfile ? 'Saving...' : 'Save Profile & Preferences'}
           </button>
         </div>
       </form>
@@ -937,9 +1158,12 @@ export function SettingsView({
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(generatedRecoveryKey);
-                  setCopiedRecoveryKey(true);
-                  setTimeout(() => setCopiedRecoveryKey(false), 1800);
+                  void copyTextToClipboard(generatedRecoveryKey).then((ok) => {
+                    if (ok) {
+                      setCopiedRecoveryKey(true);
+                      setTimeout(() => setCopiedRecoveryKey(false), 1800);
+                    }
+                  });
                 }}
                 className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded cursor-pointer shrink-0"
               >
@@ -1009,6 +1233,31 @@ export function SettingsView({
             ))}
           </div>
         )}
+      </div>
+
+      {/* Application Version & Release Automation */}
+      <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <GitBranch className="w-4 h-4 text-blue-900 mt-0.5 shrink-0" />
+          <div className="space-y-0.5">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Application Version &amp; Releases
+            </h2>
+            <p className="text-xs text-slate-600">
+              Automatically tracks iterations since v{versionInfo?.baseVersion || APP_BASE_VERSION}-
+              {versionInfo?.channel || APP_CHANNEL} and publishes matching tags to GitHub Releases.
+            </p>
+          </div>
+        </div>
+        <div className="text-right font-mono text-xs text-slate-700 space-y-0.5">
+          <div className="font-semibold text-slate-900">
+            {versionInfo?.version || APP_VERSION}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Iteration #{versionInfo?.iteration ?? APP_ITERATION}
+            {versionInfo?.commit ? ` · ${versionInfo.commit}` : ''}
+          </div>
+        </div>
       </div>
 
       {/* Interactive Google Drive / Shared Drive Folder Picker Modal */}

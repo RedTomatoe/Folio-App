@@ -12,7 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import type { PasswordResetRequestItem, UserPublic, UserRole } from '../types/folio.ts';
+import { AcademicAvatar } from './AcademicAvatar.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 interface UserManagementViewProps {
@@ -402,18 +404,23 @@ export function UserManagementView({
                     return (
                       <tr key={u.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4">
-                          <div className="font-medium text-slate-900 flex items-center gap-1.5">
-                            {u.displayName}
-                            {isSelf && <span className="text-slate-400 font-normal">(you)</span>}
-                          </div>
-                          <div className="text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2">
-                            <span className="font-mono">@{u.username}</span>
-                            {u.email && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{u.email}</span>
-                              </>
-                            )}
+                          <div className="flex items-center gap-2.5">
+                            <AcademicAvatar avatarId={u.avatarId} size="sm" />
+                            <div className="min-w-0">
+                              <div className="font-medium text-slate-900 flex items-center gap-1.5">
+                                {u.displayName}
+                                {isSelf && <span className="text-slate-400 font-normal">(you)</span>}
+                              </div>
+                              <div className="text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2">
+                                <span className="font-mono">@{u.username}</span>
+                                {u.email && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{u.email}</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
                           </div>
                         </td>
                         <td className="py-3 px-4">
@@ -568,9 +575,12 @@ export function UserManagementView({
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(issuedCodeBanner.code);
-                    setCopiedIssuedCode(true);
-                    setTimeout(() => setCopiedIssuedCode(false), 1800);
+                    void copyTextToClipboard(issuedCodeBanner.code).then((ok) => {
+                      if (ok) {
+                        setCopiedIssuedCode(true);
+                        setTimeout(() => setCopiedIssuedCode(false), 1800);
+                      }
+                    });
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded cursor-pointer"
                 >

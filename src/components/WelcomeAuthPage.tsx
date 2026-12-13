@@ -12,6 +12,8 @@ import {
   Users,
 } from 'lucide-react';
 import { api, setAuthToken } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
+import { APP_VERSION } from '../generated/appVersion.ts';
 import type { UserPublic } from '../types/folio.ts';
 
 interface WelcomeAuthPageProps {
@@ -224,9 +226,12 @@ export function WelcomeAuthPage({
                   <button
                     type="button"
                     onClick={() => {
-                      void navigator.clipboard.writeText(pendingAdminSetup.recoveryKey);
-                      setCopiedKey(true);
-                      setTimeout(() => setCopiedKey(false), 1800);
+                      void copyTextToClipboard(pendingAdminSetup.recoveryKey).then((ok) => {
+                        if (ok) {
+                          setCopiedKey(true);
+                          setTimeout(() => setCopiedKey(false), 1800);
+                        }
+                      });
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer shrink-0"
                   >
@@ -517,7 +522,9 @@ export function WelcomeAuthPage({
       </main>
 
       <footer className="px-8 py-4 border-t border-slate-200 bg-white text-xs text-slate-500 flex items-center justify-between">
-        <span>Folio Academic Library</span>
+        <span>
+          Folio Academic Library · <span className="font-mono text-slate-600">{APP_VERSION}</span>
+        </span>
         <span>Local SQLite & Structured Filesystem Storage</span>
       </footer>
     </div>

@@ -1,16 +1,28 @@
 import type {
+  AcademicAvatarId,
+  AppVersionInfo,
   AuthStatusResponse,
   Author,
   AuthorCitationStyle,
+  BadgeCategory,
+  BadgeDefinition,
+  BadgeIconKey,
+  BadgeMetric,
+  BadgeTier,
+  BinPaperRecord,
   CitationCollection,
   CitationCollectionItem,
   CitationTemplate,
   DriveFolderItem,
   DrivePdfItem,
+  FolderStructure,
+  GroupBoard,
+  GroupMessage,
   HighlightColor,
   HighlightRect,
   IngestLogEntry,
   LibrarySettings,
+  NamingPattern,
   NotificationItem,
   PaperComment,
   PaperRatingEntry,
@@ -21,7 +33,11 @@ import type {
   PdfHighlight,
   ScholarSearchResult,
   SharePermission,
+  TagItem,
+  UserBadgesSummary,
   UserDriveSettings,
+  UserEarnedBadge,
+  UserMessage,
   UserPublic,
   UserRole,
 } from '../types/folio.ts';
@@ -119,8 +135,18 @@ export const api = {
       body: JSON.stringify(data),
     }),
   logout: () => apiRequest<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
-  updateProfile: (data: { displayName: string; email: string }) =>
-    apiRequest<UserPublic>('/auth/profile', {
+  updateProfile: (data: {
+    username?: string;
+    displayName?: string;
+    email?: string;
+    avatarId?: AcademicAvatarId;
+    defaultCitationTemplateId?: string;
+    defaultCollection?: string;
+    folderStructure?: FolderStructure;
+    namingPattern?: NamingPattern;
+    reorganizeExisting?: boolean;
+  }) =>
+    apiRequest<UserPublic & { movedCount?: number }>('/auth/profile', {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
@@ -209,15 +235,36 @@ export const api = {
       counts: {
         all: number;
         favourites: number;
+        read: number;
         mine: number;
         shared: number;
         mentions: number;
         review: number;
+        bin: number;
       };
       years: Array<{ year: number; count: number }>;
-      tags: Array<{ name: string; count: number }>;
+      tags: TagItem[];
       folders: Array<{ name: string; count: number }>;
     }>('/papers/facets'),
+  getBinPapers: () => apiRequest<BinPaperRecord[]>('/papers/bin'),
+  restorePaper: (id: string) =>
+    apiRequest<{ paper: PaperRecord }>(`/papers/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+    }),
+  batchRestorePapers: (paperIds: string[]) =>
+    apiRequest<{ restoredCount: number; skippedConflict: number }>('/papers/batch/restore', {
+      method: 'POST',
+      body: JSON.stringify({ paperIds }),
+    }),
+  batchDeletePapers: (paperIds: string[]) =>
+    apiRequest<{ deletedCount: number; skippedCount: number }>('/papers/batch/delete', {
+      method: 'POST',
+      body: JSON.stringify({ paperIds }),
+    }),
+  emptyBin: () =>
+    apiRequest<{ ok: boolean; deletedCount: number }>('/papers/bin', {
+      method: 'DELETE',
+    }),
   pinPaper: (id: string) =>
     apiRequest<{ isPinned: boolean; pinnedAt: string | null }>(
       `/papers/${encodeURIComponent(id)}/favourite`,
@@ -279,10 +326,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
-  deletePaper: (id: string) =>
-    apiRequest<{ ok: boolean }>(`/papers/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  deletePaper: (id: string, permanent = false) =>
+    apiRequest<{ ok: boolean; binned?: boolean; permanent?: boolean }>(
+      `/papers/${encodeURIComponent(id)}${permanent ? '?permanent=true' : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
   updatePaperTags: (id: string, tags: string[]) =>
     apiRequest<{ ok: boolean }>(`/papers/${encodeURIComponent(id)}/tags`, {
       method: 'PUT',
@@ -582,4 +632,163 @@ export const api = {
     if (params.oaOnly) qs.set('oaOnly', 'true');
     return apiRequest<{ results: ScholarSearchResult[] }>(`/scholar/search?${qs.toString()}`);
   },
+
+  getTags: () => apiRequest<TagItem[]>('/tags'),
+  updateTag: (
+    id: string,
+    data: { name?: string; bgColor?: string; textColor?: string }
+  ) =>
+    apiRequest<TagItem>(`/tags/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  getMessages: () =>
+    apiRequest<{ messages: UserMessage[]; unreadCount: number }>('/messages'),
+  sendMessage: (data: { recipients: string[]; subject?: string; body: string }) =>
+    apiRequest<{ sent: UserMessage[] }>('/messages', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  markMessageRead: (id: string, isRead: boolean) =>
+    apiRequest<{ ok: boolean; id: string; isRead: boolean; readAt: string | null }>(
+      `/messages/${encodeURIComponent(id)}/read`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isRead }),
+      }
+    ),
+  deleteMessage: (id: string, box?: 'inbox' | 'sent') =>
+    apiRequest<{ ok: boolean }>(
+      `/messages/${encodeURIComponent(id)}${box ? `?box=${box}` : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  getVersion: () => apiRequest<AppVersionInfo>('/version'),
+
+  markPaperRead: (id: string, year?: number) =>
+    apiRequest<{
+      isRead: boolean;
+      readAt: string;
+      readYear: number;
+      newlyEarnedBadges: UserEarnedBadge[];
+    }>(`/papers/${encodeURIComponent(id)}/read`, {
+      method: 'PUT',
+      body: JSON.stringify(year ? { year } : {}),
+    }),
+  unmarkPaperRead: (id: string) =>
+    apiRequest<{ isRead: boolean; readAt: null }>(`/papers/${encodeURIComponent(id)}/read`, {
+      method: 'DELETE',
+    }),
+  batchMarkPapersRead: (paperIds: string[], read: boolean) =>
+    apiRequest<{
+      updatedCount: number;
+      isRead: boolean;
+      newlyEarnedBadges: UserEarnedBadge[];
+    }>('/papers/batch/read', {
+      method: 'POST',
+      body: JSON.stringify({ paperIds, read }),
+    }),
+
+  getGroups: () => apiRequest<GroupBoard[]>('/groups'),
+  createGroup: (data: {
+    name: string;
+    description?: string;
+    memberIds?: string[];
+    memberUsernames?: string[];
+    readingNowPaperId?: string | null;
+    readingNowNote?: string;
+  }) =>
+    apiRequest<GroupBoard>('/groups', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateGroup: (
+    id: string,
+    data: { name?: string; description?: string; memberIds?: string[] }
+  ) =>
+    apiRequest<GroupBoard>(`/groups/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteGroup: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/groups/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  setGroupReadingNow: (id: string, data: { paperId: string | null; note?: string }) =>
+    apiRequest<GroupBoard>(`/groups/${encodeURIComponent(id)}/reading-now`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  getGroupMessages: (id: string) =>
+    apiRequest<{ group: GroupBoard; messages: GroupMessage[] }>(
+      `/groups/${encodeURIComponent(id)}/messages`
+    ),
+  postGroupMessage: (id: string, data: { body: string; isAnnouncement?: boolean }) =>
+    apiRequest<{ message: GroupMessage; newlyEarnedBadges: UserEarnedBadge[] }>(
+      `/groups/${encodeURIComponent(id)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+  deleteGroupMessage: (groupId: string, messageId: string) =>
+    apiRequest<{ ok: boolean }>(
+      `/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}`,
+      { method: 'DELETE' }
+    ),
+
+  getMyBadges: (year?: number) =>
+    apiRequest<UserBadgesSummary>(`/badges/me${year ? `?year=${year}` : ''}`),
+  getAdminBadges: () => apiRequest<BadgeDefinition[]>('/admin/badges'),
+  createAdminBadge: (data: {
+    name: string;
+    description?: string;
+    category: BadgeCategory;
+    metric: BadgeMetric;
+    threshold: number;
+    tier: BadgeTier;
+    iconKey: BadgeIconKey;
+    colorHex: string;
+    isYearly?: boolean;
+    isEnabled?: boolean;
+    sortOrder?: number;
+  }) =>
+    apiRequest<BadgeDefinition>('/admin/badges', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateAdminBadge: (
+    id: string,
+    data: Partial<
+      Pick<
+        BadgeDefinition,
+        | 'name'
+        | 'description'
+        | 'category'
+        | 'metric'
+        | 'threshold'
+        | 'tier'
+        | 'iconKey'
+        | 'colorHex'
+        | 'isYearly'
+        | 'isEnabled'
+        | 'sortOrder'
+      >
+    >
+  ) =>
+    apiRequest<BadgeDefinition>(`/admin/badges/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteAdminBadge: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/admin/badges/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  recalculateBadges: () =>
+    apiRequest<{ ok: boolean; usersUpdated: number }>('/admin/badges/recalculate', {
+      method: 'POST',
+    }),
 };

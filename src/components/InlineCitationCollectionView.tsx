@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bookmark,
   BookOpen,
@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import {
   downloadTextFile,
   findExportTemplate,
@@ -23,6 +24,7 @@ import { ConfirmDialog } from './ConfirmDialog.tsx';
 interface InlineCitationCollectionViewProps {
   collection: CitationCollection;
   templates: CitationTemplate[];
+  defaultTemplateId?: string;
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
   onCollectionsChanged: () => void;
   onCollectionDeleted: () => void;
@@ -47,6 +49,7 @@ function toSafeHttpUrl(raw: string): string | null {
 export function InlineCitationCollectionView({
   collection,
   templates,
+  defaultTemplateId,
   searchInputRef,
   onCollectionsChanged,
   onCollectionDeleted,
@@ -56,13 +59,23 @@ export function InlineCitationCollectionView({
 }: InlineCitationCollectionViewProps) {
   const [filterQuery, setFilterQuery] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
-    templates[0]?.id || 'builtin-apa'
+    defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deletingCollection, setDeletingCollection] = useState(false);
+
+  useEffect(() => {
+    if (defaultTemplateId && templates.some((t) => t.id === defaultTemplateId)) {
+      setSelectedTemplateId(defaultTemplateId);
+    }
+  }, [defaultTemplateId, templates]);
+
+  useEffect(() => {
+    setSelectedItemIds(new Set());
+  }, [collection.id]);
 
   const activeTemplate = useMemo(
     () => templates.find((t) => t.id === selectedTemplateId) || templates[0],
@@ -128,10 +141,14 @@ export function InlineCitationCollectionView({
     });
   }
 
-  function handleCiteAll() {
+  async function handleCiteAll() {
     if (!activeTemplate || exportItems.length === 0) return;
     const text = formatCitationListPlainText(exportItems, activeTemplate);
-    void navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      onNotify('Could not copy citations to clipboard');
+      return;
+    }
     setCopiedAll(true);
     setTimeout(() => setCopiedAll(false), 1800);
     onNotify(
@@ -350,9 +367,14 @@ export function InlineCitationCollectionView({
                       <button
                         type="button"
                         onClick={() => {
-                          void navigator.clipboard.writeText(formatted);
-                          setCopiedId(item.id);
-                          setTimeout(() => setCopiedId(null), 1500);
+                          void copyTextToClipboard(formatted).then((ok) => {
+                            if (ok) {
+                              setCopiedId(item.id);
+                              setTimeout(() => setCopiedId(null), 1500);
+                            } else {
+                              onNotify('Could not copy citation to clipboard');
+                            }
+                          });
                         }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
                       >
@@ -386,7 +408,7 @@ export function InlineCitationCollectionView({
 
       <ConfirmDialog
         open={confirmDeleteOpen}
-        title="Delete Citation Collection"
+        title="Delete Collection"
         description={`Delete "${collection.name}" and its ${collection.items.length} saved citation${collection.items.length === 1 ? '' : 's'}? Linked PDF papers in your library will not be deleted.`}
         confirmLabel="Delete Collection"
         busy={deletingCollection}

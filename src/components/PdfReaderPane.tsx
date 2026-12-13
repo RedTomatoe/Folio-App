@@ -15,6 +15,7 @@ import {
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { fetchPaperPdfData } from '../lib/api.ts';
+import { copyTextToClipboard } from '../lib/clipboard.ts';
 import type {
   HighlightColor,
   HighlightRect,
@@ -370,7 +371,7 @@ function PdfPageView({
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard.writeText(activeSelection.selectedText);
+                void copyTextToClipboard(activeSelection.selectedText);
                 window.getSelection()?.removeAllRanges();
                 onSelectionCaptured(null);
               }}

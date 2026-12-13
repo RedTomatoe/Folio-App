@@ -2,13 +2,62 @@ import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import { DB_PATH, INBOX_DIR, LIBRARY_DIR, ensureDirectories } from './config.ts';
 import type {
+  AcademicAvatarId,
+  BadgeCategory,
+  BadgeIconKey,
+  BadgeMetric,
+  BadgeTier,
   CitationTemplate,
   FolderStructure,
   LibrarySettings,
   NamingPattern,
+  UserPublic,
+  UserRole,
 } from '../src/types/folio.ts';
 
+export const ALL_MEMBERS_GROUP_ID = 'group-all-members';
+
 ensureDirectories();
+
+export const ALLOWED_AVATARS: readonly AcademicAvatarId[] = [
+  'atom',
+  'microscope',
+  'dna',
+  'telescope',
+  'flask',
+  'compass',
+  'manuscript',
+  'circuit',
+] as const;
+
+export function normalizeAvatarId(raw: unknown): AcademicAvatarId {
+  if (typeof raw === 'string' && (ALLOWED_AVATARS as readonly string[]).includes(raw)) {
+    return raw as AcademicAvatarId;
+  }
+  return 'atom';
+}
+
+export function normalizeFolderStructure(raw: unknown): FolderStructure {
+  if (
+    raw === 'year_author_title' ||
+    raw === 'author_year_title' ||
+    raw === 'flat_author_year_title'
+  ) {
+    return raw;
+  }
+  return 'flat_author_year_title';
+}
+
+export function normalizeNamingPattern(raw: unknown): NamingPattern {
+  if (
+    raw === 'author_year_title' ||
+    raw === 'year_author_title' ||
+    raw === 'author_paren_year_title'
+  ) {
+    return raw;
+  }
+  return 'author_year_title';
+}
 
 export const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
@@ -24,6 +73,11 @@ db.exec(`
     recovery_code_hash TEXT,
     role TEXT NOT NULL CHECK(role IN ('admin', 'member')),
     is_active INTEGER NOT NULL DEFAULT 1,
+    avatar_id TEXT NOT NULL DEFAULT 'atom',
+    default_citation_template_id TEXT NOT NULL DEFAULT 'builtin-apa',
+    default_collection TEXT NOT NULL DEFAULT 'all',
+    folder_structure TEXT NOT NULL DEFAULT 'flat_author_year_title',
+    naming_pattern TEXT NOT NULL DEFAULT 'author_year_title',
     created_at TEXT NOT NULL
   );
 
@@ -56,7 +110,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared_all', 'restricted')),
-    file_hash TEXT NOT NULL UNIQUE,
+    file_hash TEXT NOT NULL,
     file_path TEXT NOT NULL,
     original_filename TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -72,13 +126,16 @@ db.exec(`
     page_count INTEGER,
     extraction_source TEXT NOT NULL DEFAULT 'local',
     needs_review INTEGER NOT NULL DEFAULT 0,
+    deleted_at TEXT,
     added_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS tags (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    bg_color TEXT NOT NULL DEFAULT '#f1f5f9',
+    text_color TEXT NOT NULL DEFAULT '#334155'
   );
 
   CREATE TABLE IF NOT EXISTS paper_tags (
@@ -223,7 +280,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     recipient_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-    type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention')),
+    type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention', 'group_reading_now')),
     paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
     paper_title TEXT NOT NULL,
     comment_id TEXT REFERENCES comments(id) ON DELETE CASCADE,
@@ -232,6 +289,94 @@ db.exec(`
     is_read INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    deleted_by_sender INTEGER NOT NULL DEFAULT 0,
+    deleted_by_recipient INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    read_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS groups (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_all_members INTEGER NOT NULL DEFAULT 0,
+    created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    reading_now_paper_id TEXT REFERENCES papers(id) ON DELETE SET NULL,
+    reading_now_note TEXT NOT NULL DEFAULT '',
+    reading_now_set_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    reading_now_set_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS group_members (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('admin', 'member')),
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS group_messages (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    is_announcement INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS group_reads (
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    last_read_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS paper_reads (
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    read_at TEXT NOT NULL,
+    read_year INTEGER NOT NULL,
+    PRIMARY KEY (paper_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS badge_definitions (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL CHECK(category IN ('annual_reading', 'collection', 'tags', 'engagement')),
+    metric TEXT NOT NULL CHECK(metric IN ('papers_read_year', 'papers_collected', 'distinct_tags', 'papers_rated_or_commented', 'group_messages')),
+    threshold INTEGER NOT NULL CHECK(threshold >= 1),
+    tier TEXT NOT NULL CHECK(tier IN ('bronze', 'silver', 'gold', 'platinum')),
+    icon_key TEXT NOT NULL CHECK(icon_key IN ('book', 'flame', 'award', 'library', 'tag', 'compass', 'sparkles', 'message')),
+    color_hex TEXT NOT NULL DEFAULT '#1e3a8a',
+    is_yearly INTEGER NOT NULL DEFAULT 0,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS user_badges (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    badge_id TEXT NOT NULL REFERENCES badge_definitions(id) ON DELETE CASCADE,
+    award_year INTEGER NOT NULL DEFAULT 0,
+    progress_value INTEGER NOT NULL DEFAULT 0,
+    earned_at TEXT NOT NULL,
+    UNIQUE(user_id, badge_id, award_year)
   );
 `);
 
@@ -244,10 +389,143 @@ function ensureColumn(table: string, column: string, definition: string): void {
 
 ensureColumn('users', 'email', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('users', 'recovery_code_hash', 'TEXT');
+ensureColumn('users', 'avatar_id', "TEXT NOT NULL DEFAULT 'atom'");
+ensureColumn('users', 'default_citation_template_id', "TEXT NOT NULL DEFAULT 'builtin-apa'");
+ensureColumn('users', 'default_collection', "TEXT NOT NULL DEFAULT 'all'");
+ensureColumn('users', 'folder_structure', "TEXT NOT NULL DEFAULT 'flat_author_year_title'");
+ensureColumn('users', 'naming_pattern', "TEXT NOT NULL DEFAULT 'author_year_title'");
+
+ensureColumn('tags', 'bg_color', "TEXT NOT NULL DEFAULT '#f1f5f9'");
+ensureColumn('tags', 'text_color', "TEXT NOT NULL DEFAULT '#334155'");
+
+ensureColumn('papers', 'deleted_at', 'TEXT');
+
 ensureColumn('comments', 'quote_text', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('comments', 'quote_page', 'INTEGER');
 ensureColumn('comments', 'quote_rects_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('paper_ratings', 'created_at', "TEXT NOT NULL DEFAULT ''");
+
+// Migrate legacy global UNIQUE(file_hash) on papers so each user can independently upload PDFs
+// into their own isolated subfolder, and deleted items in Bin do not block re-upload.
+const papersTableDef = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'papers'")
+  .get() as { sql?: string } | undefined;
+
+if (papersTableDef?.sql && /file_hash\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(papersTableDef.sql)) {
+  db.pragma('foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE papers_migrated (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared_all', 'restricted')),
+          file_hash TEXT NOT NULL,
+          file_path TEXT NOT NULL,
+          original_filename TEXT NOT NULL,
+          title TEXT NOT NULL,
+          authors_json TEXT NOT NULL,
+          year INTEGER,
+          venue TEXT NOT NULL DEFAULT '',
+          volume TEXT NOT NULL DEFAULT '',
+          issue TEXT NOT NULL DEFAULT '',
+          pages TEXT NOT NULL DEFAULT '',
+          doi TEXT NOT NULL DEFAULT '',
+          abstract TEXT NOT NULL DEFAULT '',
+          full_text_excerpt TEXT NOT NULL DEFAULT '',
+          page_count INTEGER,
+          extraction_source TEXT NOT NULL DEFAULT 'local',
+          needs_review INTEGER NOT NULL DEFAULT 0,
+          deleted_at TEXT,
+          added_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO papers_migrated (
+          id, owner_id, visibility, file_hash, file_path, original_filename,
+          title, authors_json, year, venue, volume, issue, pages, doi, abstract,
+          full_text_excerpt, page_count, extraction_source, needs_review, deleted_at,
+          added_at, updated_at
+        )
+        SELECT
+          id, owner_id, visibility, file_hash, file_path, original_filename,
+          title, authors_json, year, venue, volume, issue, pages, doi, abstract,
+          full_text_excerpt, page_count, extraction_source, needs_review, deleted_at,
+          added_at, updated_at
+        FROM papers;
+
+        DROP TABLE papers;
+        ALTER TABLE papers_migrated RENAME TO papers;
+      `);
+    })();
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
+}
+
+// Migrate legacy notifications CHECK constraint so group_reading_now notifications are allowed.
+const notifTableDef = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'")
+  .get() as { sql?: string } | undefined;
+
+if (notifTableDef?.sql && !notifTableDef.sql.includes('group_reading_now')) {
+  db.pragma('foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE notifications_migrated (
+          id TEXT PRIMARY KEY,
+          recipient_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention', 'group_reading_now')),
+          paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
+          paper_title TEXT NOT NULL,
+          comment_id TEXT REFERENCES comments(id) ON DELETE CASCADE,
+          summary TEXT NOT NULL,
+          batch_count INTEGER NOT NULL DEFAULT 1,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO notifications_migrated (
+          id, recipient_user_id, actor_user_id, type, paper_id, paper_title,
+          comment_id, summary, batch_count, is_read, created_at, updated_at
+        )
+        SELECT
+          id, recipient_user_id, actor_user_id, type, paper_id, paper_title,
+          comment_id, summary, batch_count, is_read, created_at, updated_at
+        FROM notifications;
+
+        DROP TABLE notifications;
+        ALTER TABLE notifications_migrated RENAME TO notifications;
+      `);
+    })();
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
+}
+
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_papers_owner_hash_active
+  ON papers(owner_id, file_hash)
+  WHERE deleted_at IS NULL;
+
+  CREATE INDEX IF NOT EXISTS idx_messages_recipient
+  ON messages(recipient_id, deleted_by_recipient, is_read, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_messages_sender
+  ON messages(sender_id, deleted_by_sender, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_group_messages_group_created
+  ON group_messages(group_id, created_at);
+
+  CREATE INDEX IF NOT EXISTS idx_paper_reads_user_year
+  ON paper_reads(user_id, read_year);
+
+  CREATE INDEX IF NOT EXISTS idx_user_badges_user
+  ON user_badges(user_id, award_year);
+`);
 
 const defaultSettings: Record<string, string> = {
   folderStructure: 'flat_author_year_title',
@@ -349,6 +627,265 @@ for (const tpl of builtInTemplates) {
   );
 }
 
+// Seed canonical All Members group message board
+db.prepare(
+  `INSERT OR IGNORE INTO groups (
+     id, name, description, is_all_members, created_by_user_id,
+     reading_now_paper_id, reading_now_note, reading_now_set_by_user_id, reading_now_set_at,
+     created_at, updated_at
+   ) VALUES (?, ?, ?, 1, NULL, NULL, '', NULL, NULL, ?, ?)`
+).run(
+  ALL_MEMBERS_GROUP_ID,
+  'All Members Lounge',
+  'General discussion, lab announcements, and shared Reading Now selections for all workspace members.',
+  nowIso,
+  nowIso
+);
+
+// Seed default achievement badges (yearly reading series + collection + tags + engagement)
+const defaultBadges: Array<{
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  category: BadgeCategory;
+  metric: BadgeMetric;
+  threshold: number;
+  tier: BadgeTier;
+  iconKey: BadgeIconKey;
+  colorHex: string;
+  isYearly: boolean;
+  sortOrder: number;
+}> = [
+  {
+    id: 'badge-read-1',
+    slug: 'first-page',
+    name: 'First Page',
+    description: 'Mark 1 paper as read during a calendar year.',
+    category: 'annual_reading',
+    metric: 'papers_read_year',
+    threshold: 1,
+    tier: 'bronze',
+    iconKey: 'book',
+    colorHex: '#92400e',
+    isYearly: true,
+    sortOrder: 10,
+  },
+  {
+    id: 'badge-read-5',
+    slug: 'seminar-reader',
+    name: 'Seminar Reader',
+    description: 'Complete 5 papers in a single calendar year.',
+    category: 'annual_reading',
+    metric: 'papers_read_year',
+    threshold: 5,
+    tier: 'silver',
+    iconKey: 'flame',
+    colorHex: '#1e40af',
+    isYearly: true,
+    sortOrder: 20,
+  },
+  {
+    id: 'badge-read-15',
+    slug: 'literature-scholar',
+    name: 'Literature Scholar',
+    description: 'Complete 15 papers in a single calendar year.',
+    category: 'annual_reading',
+    metric: 'papers_read_year',
+    threshold: 15,
+    tier: 'gold',
+    iconKey: 'award',
+    colorHex: '#b45309',
+    isYearly: true,
+    sortOrder: 30,
+  },
+  {
+    id: 'badge-read-30',
+    slug: 'deep-bibliophile',
+    name: 'Deep Bibliophile',
+    description: 'Complete 30 papers in a single calendar year.',
+    category: 'annual_reading',
+    metric: 'papers_read_year',
+    threshold: 30,
+    tier: 'platinum',
+    iconKey: 'sparkles',
+    colorHex: '#0f766e',
+    isYearly: true,
+    sortOrder: 40,
+  },
+  {
+    id: 'badge-read-50',
+    slug: 'canon-laureate',
+    name: 'Canon Laureate',
+    description: 'Complete 50 papers in a single calendar year.',
+    category: 'annual_reading',
+    metric: 'papers_read_year',
+    threshold: 50,
+    tier: 'platinum',
+    iconKey: 'compass',
+    colorHex: '#4338ca',
+    isYearly: true,
+    sortOrder: 50,
+  },
+  {
+    id: 'badge-collect-5',
+    slug: 'curators-shelf',
+    name: "Curator's Shelf",
+    description: 'Collect 5 active papers in your personal library.',
+    category: 'collection',
+    metric: 'papers_collected',
+    threshold: 5,
+    tier: 'bronze',
+    iconKey: 'library',
+    colorHex: '#334155',
+    isYearly: false,
+    sortOrder: 60,
+  },
+  {
+    id: 'badge-collect-25',
+    slug: 'lab-archivist',
+    name: 'Lab Archivist',
+    description: 'Collect 25 active papers in your personal library.',
+    category: 'collection',
+    metric: 'papers_collected',
+    threshold: 25,
+    tier: 'silver',
+    iconKey: 'library',
+    colorHex: '#1e3a8a',
+    isYearly: false,
+    sortOrder: 70,
+  },
+  {
+    id: 'badge-collect-75',
+    slug: 'grand-librarian',
+    name: 'Grand Librarian',
+    description: 'Collect 75 active papers in your personal library.',
+    category: 'collection',
+    metric: 'papers_collected',
+    threshold: 75,
+    tier: 'gold',
+    iconKey: 'library',
+    colorHex: '#b45309',
+    isYearly: false,
+    sortOrder: 80,
+  },
+  {
+    id: 'badge-tags-5',
+    slug: 'taxonomy-builder',
+    name: 'Taxonomy Builder',
+    description: 'Organize your papers with 5 distinct tags.',
+    category: 'tags',
+    metric: 'distinct_tags',
+    threshold: 5,
+    tier: 'silver',
+    iconKey: 'tag',
+    colorHex: '#0369a1',
+    isYearly: false,
+    sortOrder: 90,
+  },
+  {
+    id: 'badge-tags-15',
+    slug: 'tag-master',
+    name: 'Tag Master',
+    description: 'Organize your papers with 15 distinct tags.',
+    category: 'tags',
+    metric: 'distinct_tags',
+    threshold: 15,
+    tier: 'gold',
+    iconKey: 'tag',
+    colorHex: '#6d28d9',
+    isYearly: false,
+    sortOrder: 100,
+  },
+  {
+    id: 'badge-review-5',
+    slug: 'critical-reviewer',
+    name: 'Critical Reviewer',
+    description: 'Rate or annotate 5 research papers with comments.',
+    category: 'engagement',
+    metric: 'papers_rated_or_commented',
+    threshold: 5,
+    tier: 'silver',
+    iconKey: 'sparkles',
+    colorHex: '#047857',
+    isYearly: false,
+    sortOrder: 110,
+  },
+  {
+    id: 'badge-group-5',
+    slug: 'colloquium-voice',
+    name: 'Colloquium Voice',
+    description: 'Post 5 discussion messages in group boards.',
+    category: 'engagement',
+    metric: 'group_messages',
+    threshold: 5,
+    tier: 'bronze',
+    iconKey: 'message',
+    colorHex: '#1d4ed8',
+    isYearly: false,
+    sortOrder: 120,
+  },
+];
+
+const insertBadge = db.prepare(`
+  INSERT OR IGNORE INTO badge_definitions (
+    id, slug, name, description, category, metric, threshold, tier,
+    icon_key, color_hex, is_yearly, is_enabled, sort_order, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+`);
+for (const b of defaultBadges) {
+  insertBadge.run(
+    b.id,
+    b.slug,
+    b.name,
+    b.description,
+    b.category,
+    b.metric,
+    b.threshold,
+    b.tier,
+    b.iconKey,
+    b.colorHex,
+    b.isYearly ? 1 : 0,
+    b.sortOrder,
+    nowIso,
+    nowIso
+  );
+}
+
+export interface RawUserRow {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  role: UserRole;
+  is_active: number;
+  avatar_id?: string | null;
+  default_citation_template_id?: string | null;
+  default_collection?: string | null;
+  folder_structure?: string | null;
+  naming_pattern?: string | null;
+  created_at: string;
+  paper_count?: number;
+}
+
+export function mapUserRowToPublic(row: RawUserRow): UserPublic {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    email: row.email || '',
+    role: row.role,
+    isActive: Boolean(row.is_active),
+    createdAt: row.created_at,
+    ...(typeof row.paper_count === 'number' ? { paperCount: row.paper_count } : {}),
+    avatarId: normalizeAvatarId(row.avatar_id),
+    defaultCitationTemplateId: row.default_citation_template_id || 'builtin-apa',
+    defaultCollection: row.default_collection || 'all',
+    folderStructure: normalizeFolderStructure(row.folder_structure),
+    namingPattern: normalizeNamingPattern(row.naming_pattern),
+  };
+}
+
 export function getSettings(): LibrarySettings {
   const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{
     key: string;
@@ -356,14 +893,31 @@ export function getSettings(): LibrarySettings {
   }>;
   const map = new Map(rows.map((r) => [r.key, r.value]));
   return {
-    folderStructure: (map.get('folderStructure') as FolderStructure) || 'flat_author_year_title',
-    namingPattern: (map.get('namingPattern') as NamingPattern) || 'author_year_title',
+    folderStructure: normalizeFolderStructure(map.get('folderStructure')),
+    namingPattern: normalizeNamingPattern(map.get('namingPattern')),
     enableCrossref: map.get('enableCrossref') !== 'false',
     enableGeminiFallback: map.get('enableGeminiFallback') !== 'false',
     autoWatchInbox: map.get('autoWatchInbox') !== 'false',
     inboxDir: INBOX_DIR,
     libraryDir: LIBRARY_DIR,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+  };
+}
+
+export function getUserOrganizationSettings(userId: string): LibrarySettings {
+  const base = getSettings();
+  const userRow = db
+    .prepare('SELECT folder_structure, naming_pattern FROM users WHERE id = ?')
+    .get(userId) as { folder_structure?: string | null; naming_pattern?: string | null } | undefined;
+  if (!userRow) return base;
+  return {
+    ...base,
+    folderStructure: userRow.folder_structure
+      ? normalizeFolderStructure(userRow.folder_structure)
+      : base.folderStructure,
+    namingPattern: userRow.naming_pattern
+      ? normalizeNamingPattern(userRow.naming_pattern)
+      : base.namingPattern,
   };
 }
 

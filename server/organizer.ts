@@ -14,6 +14,15 @@ function sanitizeSegment(input: string, maxLen = 80): string {
   return (lastSpace > 20 ? slice.slice(0, lastSpace) : slice).trim();
 }
 
+export function sanitizeUserSubfolder(username: string): string {
+  const clean = (username || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '_')
+    .replace(/^\.+/, '');
+  return clean.slice(0, 32) || 'user';
+}
+
 export function formatAuthorsForFilename(authors: Author[]): string {
   if (!authors || authors.length === 0) return 'Unknown Author';
   const lastOf = (a: Author) => sanitizeSegment(a.last || a.first || 'Unknown', 32);
@@ -24,7 +33,8 @@ export function formatAuthorsForFilename(authors: Author[]): string {
 
 export function buildStructuredRelativePath(
   meta: { authors: Author[]; year: number | null; title: string },
-  settings: LibrarySettings
+  settings: LibrarySettings,
+  ownerUsername?: string
 ): string {
   const authorLabel = formatAuthorsForFilename(meta.authors);
   const firstAuthorFolder = sanitizeSegment(
@@ -50,18 +60,27 @@ export function buildStructuredRelativePath(
 
   const filename = `${sanitizeSegment(baseFilename, 150)}.pdf`;
 
+  let innerRel: string;
   switch (settings.folderStructure) {
     case 'author_year_title':
-      return path.posix.join(firstAuthorFolder, filename);
+      innerRel = path.posix.join(firstAuthorFolder, filename);
+      break;
     case 'year_author_title':
-      return path.posix.join(yearLabel, filename);
+      innerRel = path.posix.join(yearLabel, filename);
+      break;
     case 'flat_author_year_title':
     default:
-      return filename;
+      innerRel = filename;
+      break;
   }
+
+  if (ownerUsername && ownerUsername.trim()) {
+    return path.posix.join(sanitizeUserSubfolder(ownerUsername), innerRel);
+  }
+  return innerRel;
 }
 
-function moveFileSafely(srcAbs: string, destAbs: string): void {
+export function moveFileSafely(srcAbs: string, destAbs: string): void {
   if (path.resolve(srcAbs) === path.resolve(destAbs)) return;
   fs.mkdirSync(path.dirname(destAbs), { recursive: true });
   try {
@@ -77,7 +96,7 @@ function moveFileSafely(srcAbs: string, destAbs: string): void {
   }
 }
 
-function cleanupEmptyParentDirs(fileAbs: string): void {
+export function cleanupEmptyParentDirs(fileAbs: string): void {
   let dir = path.dirname(fileAbs);
   const libraryRoot = path.resolve(LIBRARY_DIR);
   while (dir !== libraryRoot && dir.startsWith(libraryRoot + path.sep)) {
@@ -99,9 +118,10 @@ export function placeFileInLibrary(
   sourceAbsPath: string,
   meta: { authors: Author[]; year: number | null; title: string },
   settings: LibrarySettings,
-  existingRelPath?: string
+  existingRelPath?: string,
+  ownerUsername?: string
 ): string {
-  const desiredRel = buildStructuredRelativePath(meta, settings);
+  const desiredRel = buildStructuredRelativePath(meta, settings, ownerUsername);
   const parsed = path.posix.parse(desiredRel);
 
   let candidateRel = desiredRel;

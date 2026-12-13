@@ -3,10 +3,15 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { INBOX_DIR, LIBRARY_DIR, resolveInside } from './config.ts';
-import { db, getSettings, logIngest } from './db.ts';
+import { db, getSettings, getUserOrganizationSettings, logIngest } from './db.ts';
 import { getFirstAdminId } from './auth.ts';
 import { extractMetadataFromPdf } from './metadata.ts';
-import { placeFileInLibrary } from './organizer.ts';
+import {
+  cleanupEmptyParentDirs,
+  moveFileSafely,
+  placeFileInLibrary,
+  sanitizeUserSubfolder,
+} from './organizer.ts';
 import type { PaperVisibility } from '../src/types/folio.ts';
 
 let watcher: FSWatcher | null = null;
@@ -18,6 +23,13 @@ const processingPaths = new Set<string>();
 function computeSha256(filePath: string): string {
   const buf = fs.readFileSync(filePath);
   return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function getOwnerUsername(ownerId: string): string {
+  const row = db.prepare('SELECT username FROM users WHERE id = ?').get(ownerId) as
+    | { username: string }
+    | undefined;
+  return row ? sanitizeUserSubfolder(row.username) : 'user';
 }
 
 export interface IngestResult {
@@ -52,8 +64,10 @@ export async function ingestPdfFile(
 
     const fileHash = computeSha256(sourceAbsPath);
     const existing = db
-      .prepare('SELECT id, title, file_path FROM papers WHERE file_hash = ?')
-      .get(fileHash) as { id: string; title: string; file_path: string } | undefined;
+      .prepare(
+        'SELECT id, title, file_path FROM papers WHERE owner_id = ? AND file_hash = ? AND deleted_at IS NULL'
+      )
+      .get(ownerId, fileHash) as { id: string; title: string; file_path: string } | undefined;
 
     if (existing) {
       if (removeSourceIfDuplicate && fs.existsSync(sourceAbsPath)) {
@@ -74,9 +88,16 @@ export async function ingestPdfFile(
       };
     }
 
-    const settings = getSettings();
-    const extracted = await extractMetadataFromPdf(sourceAbsPath, originalFilename, settings);
-    const structuredRelPath = placeFileInLibrary(sourceAbsPath, extracted, settings);
+    const userSettings = getUserOrganizationSettings(ownerId);
+    const ownerFolder = getOwnerUsername(ownerId);
+    const extracted = await extractMetadataFromPdf(sourceAbsPath, originalFilename, userSettings);
+    const structuredRelPath = placeFileInLibrary(
+      sourceAbsPath,
+      extracted,
+      userSettings,
+      undefined,
+      ownerFolder
+    );
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -204,7 +225,9 @@ function attachWatcher(usePolling: boolean): void {
 
     if (!usePolling && !pollingFallbackActive) {
       pollingFallbackActive = true;
-      console.warn('Falling back to polling mode for inbox directory (no native file watchers required).');
+      console.warn(
+        'Falling back to polling mode for inbox directory (no native file watchers required).'
+      );
       try {
         attachWatcher(true);
       } catch {
@@ -241,12 +264,23 @@ export function stopInboxWatcher(): void {
   pollingFallbackActive = false;
 }
 
-export function reorganizeLibraryOnDisk(): number {
-  const settings = getSettings();
-  const rows = db
-    .prepare('SELECT id, file_path, title, authors_json, year FROM papers')
-    .all() as Array<{
+export function reorganizeLibraryOnDisk(targetOwnerId?: string): number {
+  const query = targetOwnerId
+    ? `SELECT p.id, p.owner_id, u.username AS owner_username, p.file_path, p.title, p.authors_json, p.year
+       FROM papers p
+       JOIN users u ON u.id = p.owner_id
+       WHERE p.deleted_at IS NULL AND p.owner_id = ?`
+    : `SELECT p.id, p.owner_id, u.username AS owner_username, p.file_path, p.title, p.authors_json, p.year
+       FROM papers p
+       JOIN users u ON u.id = p.owner_id
+       WHERE p.deleted_at IS NULL`;
+
+  const rows = (
+    targetOwnerId ? db.prepare(query).all(targetOwnerId) : db.prepare(query).all()
+  ) as Array<{
     id: string;
+    owner_id: string;
+    owner_username: string;
     file_path: string;
     title: string;
     authors_json: string;
@@ -261,11 +295,13 @@ export function reorganizeLibraryOnDisk(): number {
       const currentAbs = resolveInside(LIBRARY_DIR, row.file_path);
       if (!fs.existsSync(currentAbs)) continue;
       const authors = JSON.parse(row.authors_json || '[]');
+      const ownerSettings = getUserOrganizationSettings(row.owner_id);
       const newRel = placeFileInLibrary(
         currentAbs,
         { authors, year: row.year, title: row.title },
-        settings,
-        row.file_path
+        ownerSettings,
+        row.file_path,
+        row.owner_username
       );
       if (newRel !== row.file_path) {
         updateStmt.run(newRel, new Date().toISOString(), row.id);
@@ -276,6 +312,129 @@ export function reorganizeLibraryOnDisk(): number {
     }
   }
   return movedCount;
+}
+
+export function migrateRootPapersToUserSubfolders(): number {
+  const rows = db
+    .prepare(
+      `SELECT p.id, p.owner_id, u.username AS owner_username, p.file_path, p.title, p.authors_json, p.year
+       FROM papers p
+       JOIN users u ON u.id = p.owner_id`
+    )
+    .all() as Array<{
+    id: string;
+    owner_id: string;
+    owner_username: string;
+    file_path: string;
+    title: string;
+    authors_json: string;
+    year: number | null;
+  }>;
+
+  let movedCount = 0;
+  const updateStmt = db.prepare('UPDATE papers SET file_path = ? WHERE id = ?');
+
+  for (const row of rows) {
+    const expectedPrefix = `${sanitizeUserSubfolder(row.owner_username)}/`;
+    if (row.file_path.startsWith(expectedPrefix)) continue;
+
+    try {
+      const currentAbs = resolveInside(LIBRARY_DIR, row.file_path);
+      if (!fs.existsSync(currentAbs)) continue;
+      const authors = JSON.parse(row.authors_json || '[]');
+      const ownerSettings = getUserOrganizationSettings(row.owner_id);
+      const newRel = placeFileInLibrary(
+        currentAbs,
+        { authors, year: row.year, title: row.title },
+        ownerSettings,
+        row.file_path,
+        row.owner_username
+      );
+      if (newRel !== row.file_path) {
+        updateStmt.run(newRel, row.id);
+        movedCount++;
+      }
+    } catch {
+      // Skip files that cannot be moved
+    }
+  }
+
+  return movedCount;
+}
+
+export function renameOwnerLibraryFiles(
+  ownerId: string,
+  oldUsername: string,
+  newUsername: string
+): number {
+  const oldPrefix = sanitizeUserSubfolder(oldUsername);
+  const newPrefix = sanitizeUserSubfolder(newUsername);
+  if (oldPrefix === newPrefix) return 0;
+
+  const rows = db
+    .prepare('SELECT id, file_path FROM papers WHERE owner_id = ?')
+    .all(ownerId) as Array<{ id: string; file_path: string }>;
+
+  let moved = 0;
+  const updateStmt = db.prepare('UPDATE papers SET file_path = ? WHERE id = ?');
+
+  for (const row of rows) {
+    const cleanRel = row.file_path.replace(/^\/+/, '');
+    const suffix = cleanRel.startsWith(`${oldPrefix}/`)
+      ? cleanRel.slice(oldPrefix.length + 1)
+      : cleanRel;
+    let targetRel = path.posix.join(newPrefix, suffix);
+    const parsed = path.posix.parse(targetRel);
+
+    try {
+      const srcAbs = resolveInside(LIBRARY_DIR, row.file_path);
+      let counter = 2;
+      let destAbs = resolveInside(LIBRARY_DIR, targetRel);
+      while (fs.existsSync(destAbs) && path.resolve(destAbs) !== path.resolve(srcAbs)) {
+        targetRel = path.posix.join(parsed.dir, `${parsed.name} (${counter})${parsed.ext}`);
+        destAbs = resolveInside(LIBRARY_DIR, targetRel);
+        counter++;
+      }
+      if (fs.existsSync(srcAbs)) {
+        moveFileSafely(srcAbs, destAbs);
+        cleanupEmptyParentDirs(srcAbs);
+      }
+      updateStmt.run(targetRel, row.id);
+      moved++;
+    } catch {
+      // Keep existing path on error
+    }
+  }
+
+  return moved;
+}
+
+export function purgeExpiredBinPapers(maxAgeDays = 30): number {
+  const cutoffIso = new Date(Date.now() - maxAgeDays * 24 * 60 * 60 * 1000).toISOString();
+  const expired = db
+    .prepare('SELECT id, file_path FROM papers WHERE deleted_at IS NOT NULL AND deleted_at <= ?')
+    .all(cutoffIso) as Array<{ id: string; file_path: string }>;
+
+  if (expired.length === 0) return 0;
+
+  const deleteStmt = db.prepare('DELETE FROM papers WHERE id = ?');
+  let purged = 0;
+
+  for (const row of expired) {
+    try {
+      const absPath = resolveInside(LIBRARY_DIR, row.file_path);
+      if (fs.existsSync(absPath)) {
+        fs.unlinkSync(absPath);
+        cleanupEmptyParentDirs(absPath);
+      }
+    } catch {
+      // Ignore missing files on disk
+    }
+    deleteStmt.run(row.id);
+    purged++;
+  }
+
+  return purged;
 }
 
 export function writeSampleAcademicPdfToInbox(): string {
@@ -296,9 +455,12 @@ export function writeSampleAcademicPdfToInbox(): string {
     'mechanisms, dispensing with recurrence and convolutions entirely.',
   ];
 
-  const escapePdfText = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const escapePdfText = (s: string) =>
+    s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
   const textOps = lines
-    .map((line, i) => `BT /F1 ${i === 0 ? 16 : 11} Tf 56 ${740 - i * 22} Td (${escapePdfText(line)}) Tj ET`)
+    .map(
+      (line, i) => `BT /F1 ${i === 0 ? 16 : 11} Tf 56 ${740 - i * 22} Td (${escapePdfText(line)}) Tj ET`
+    )
     .join('\n');
 
   const objects: string[] = [];
@@ -307,7 +469,9 @@ export function writeSampleAcademicPdfToInbox(): string {
   objects.push(
     '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n'
   );
-  objects.push(`4 0 obj\n<< /Length ${Buffer.byteLength(textOps, 'utf8')} >>\nstream\n${textOps}\nendstream\nendobj\n`);
+  objects.push(
+    `4 0 obj\n<< /Length ${Buffer.byteLength(textOps, 'utf8')} >>\nstream\n${textOps}\nendstream\nendobj\n`
+  );
   objects.push('5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n');
   objects.push(
     '6 0 obj\n<< /Title (Attention Is All You Need) /Author (Ashish Vaswani; Noam Shazeer; Niki Parmar; Jakob Uszkoreit) /CreationDate (D:20170612000000Z) >>\nendobj\n'

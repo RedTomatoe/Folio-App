@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { db } from './db.ts';
-import type { UserPublic, UserRole } from '../src/types/folio.ts';
+import { db, mapUserRowToPublic, type RawUserRow } from './db.ts';
+import type { UserPublic } from '../src/types/folio.ts';
 
 export interface AuthenticatedRequest extends Request {
   user?: UserPublic;
@@ -62,28 +62,21 @@ export function createSession(userId: string): string {
   return rawToken;
 }
 
-export function getUserFromToken(rawToken: string | undefined): { user: UserPublic; tokenHash: string } | null {
+export function getUserFromToken(
+  rawToken: string | undefined
+): { user: UserPublic; tokenHash: string } | null {
   if (!rawToken) return null;
   const tokenHash = hashToken(rawToken);
   const row = db
     .prepare(
-      `SELECT u.id, u.username, u.display_name, u.email, u.role, u.is_active, u.created_at, s.expires_at
+      `SELECT u.id, u.username, u.display_name, u.email, u.role, u.is_active,
+              u.avatar_id, u.default_citation_template_id, u.default_collection,
+              u.folder_structure, u.naming_pattern, u.created_at, s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`
     )
-    .get(tokenHash) as
-    | {
-        id: string;
-        username: string;
-        display_name: string;
-        email: string;
-        role: UserRole;
-        is_active: number;
-        created_at: string;
-        expires_at: string;
-      }
-    | undefined;
+    .get(tokenHash) as (RawUserRow & { expires_at: string }) | undefined;
 
   if (!row) return null;
   if (!row.is_active || new Date(row.expires_at).getTime() < Date.now()) {
@@ -92,15 +85,7 @@ export function getUserFromToken(rawToken: string | undefined): { user: UserPubl
   }
   return {
     tokenHash,
-    user: {
-      id: row.id,
-      username: row.username,
-      displayName: row.display_name,
-      email: row.email || '',
-      role: row.role,
-      isActive: Boolean(row.is_active),
-      createdAt: row.created_at,
-    },
+    user: mapUserRowToPublic(row),
   };
 }
 
@@ -141,7 +126,9 @@ export function getUserCount(): number {
 
 export function getFirstAdminId(): string | null {
   const row = db
-    .prepare("SELECT id FROM users WHERE role = 'admin' AND is_active = 1 ORDER BY created_at ASC LIMIT 1")
+    .prepare(
+      "SELECT id FROM users WHERE role = 'admin' AND is_active = 1 ORDER BY created_at ASC LIMIT 1"
+    )
     .get() as { id: string } | undefined;
   if (row) return row.id;
   const anyUser = db.prepare('SELECT id FROM users ORDER BY created_at ASC LIMIT 1').get() as
@@ -155,12 +142,14 @@ export function getPaperAccess(
   paperId: string
 ): { canRead: boolean; canEdit: boolean; mentionShared: boolean } {
   const paper = db
-    .prepare('SELECT id, owner_id, visibility FROM papers WHERE id = ?')
-    .get(paperId) as { id: string; owner_id: string; visibility: string } | undefined;
-  if (!paper) {
+    .prepare('SELECT id, owner_id, visibility, deleted_at FROM papers WHERE id = ?')
+    .get(paperId) as
+    | { id: string; owner_id: string; visibility: string; deleted_at: string | null }
+    | undefined;
+  if (!paper || paper.deleted_at !== null) {
     return { canRead: false, canEdit: false, mentionShared: false };
   }
-  if (user.role === 'admin' || paper.owner_id === user.id) {
+  if (paper.owner_id === user.id) {
     return { canRead: true, canEdit: true, mentionShared: false };
   }
 
@@ -178,8 +167,28 @@ export function getPaperAccess(
     )
     .get(paperId, user.id) as { hit: number } | undefined;
 
+  const groupShared = db
+    .prepare(
+      `SELECT 1 AS hit
+       FROM groups g
+       WHERE g.reading_now_paper_id = ?
+         AND (
+           g.is_all_members = 1
+           OR EXISTS (
+             SELECT 1 FROM group_members gm
+             WHERE gm.group_id = g.id AND gm.user_id = ?
+           )
+         )
+       LIMIT 1`
+    )
+    .get(paperId, user.id) as { hit: number } | undefined;
+
   const mentionShared = Boolean(mention);
-  const canRead = paper.visibility === 'shared_all' || Boolean(share) || mentionShared;
+  const canRead =
+    paper.visibility === 'shared_all' ||
+    Boolean(share) ||
+    mentionShared ||
+    Boolean(groupShared);
   const canEdit = share?.permission === 'edit';
   return { canRead, canEdit, mentionShared };
 }

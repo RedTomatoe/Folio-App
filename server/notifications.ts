@@ -13,6 +13,7 @@ export function createOrBatchNotification(params: {
   paperId: string;
   paperTitle: string;
   commentId?: string | null;
+  groupName?: string;
 }): void {
   const {
     recipientUserId,
@@ -22,6 +23,7 @@ export function createOrBatchNotification(params: {
     paperId,
     paperTitle,
     commentId = null,
+    groupName,
   } = params;
 
   if (!recipientUserId || recipientUserId === actorUserId) return;
@@ -75,6 +77,8 @@ export function createOrBatchNotification(params: {
 
     if (type === 'paper_shared') {
       summary = `@${actorUsername} shared ${nextCount} papers with you (latest: "${shortTitle}")`;
+    } else if (type === 'group_reading_now') {
+      summary = `@${actorUsername} updated Reading Now${groupName ? ` in ${groupName}` : ''} (${nextCount} updates · latest: "${shortTitle}")`;
     } else if (existingAnyUnread.paper_id === paperId) {
       summary = `@${actorUsername} mentioned you ${nextCount} times on "${shortTitle}"`;
     } else {
@@ -83,7 +87,7 @@ export function createOrBatchNotification(params: {
 
     // If batched across multiple distinct papers, keep paper_id null for paper_shared so clicking opens Shared With Me
     const nextPaperId =
-      existingAnyUnread.paper_id === paperId ? paperId : null;
+      existingAnyUnread.paper_id === paperId ? paperId : type === 'group_reading_now' ? paperId : null;
 
     db.prepare(
       `UPDATE notifications
@@ -96,7 +100,9 @@ export function createOrBatchNotification(params: {
   const singleSummary =
     type === 'paper_shared'
       ? `@${actorUsername} shared "${shortTitle}" with you`
-      : `@${actorUsername} mentioned you in a comment on "${shortTitle}"`;
+      : type === 'group_reading_now'
+        ? `@${actorUsername} set Reading Now${groupName ? ` in ${groupName}` : ''}: "${shortTitle}"`
+        : `@${actorUsername} mentioned you in a comment on "${shortTitle}"`;
 
   db.prepare(
     `INSERT INTO notifications (
