@@ -1,6 +1,6 @@
 # Folio — Academic PDF Organizer
 
-**Folio** is a self-hosted, Docker-ready academic PDF library and citation workspace. Drop research papers into a watched shared folder, upload them from the browser, or pull them from a personal Google Drive / Shared Drive folder—Folio extracts bibliographic metadata, renames and organizes files into a clean directory tree, and provides an interactive PDF reader with highlights, pinned collaborative comments, ratings, and templated citations.
+**Folio** is a self-hosted, Docker-ready academic PDF library and citation workspace bilt with Google AI Studio. Drop research papers into a watched shared folder, upload them from the browser, or pull them from a personal Google Drive / Shared Drive folder—Folio extracts bibliographic metadata, renames and organizes files into a clean directory tree, and provides an interactive PDF reader with highlights, pinned collaborative comments, ratings, and templated citations.
 
 ---
 
