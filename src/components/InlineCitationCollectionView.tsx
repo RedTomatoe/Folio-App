@@ -16,8 +16,7 @@ import {
   findExportTemplate,
   formatAuthorsSummary,
   formatCitationListPlainText,
-  formatCitationListResolved,
-  formatCitationsResolved,
+  formatPaperCitation,
 } from '../lib/citationFormatter.ts';
 import type { CitationCollection, CitationTemplate } from '../types/folio.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
@@ -64,7 +63,6 @@ export function InlineCitationCollectionView({
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
-  const [copyingAll, setCopyingAll] = useState(false);
   const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deletingCollection, setDeletingCollection] = useState(false);
@@ -103,9 +101,9 @@ export function InlineCitationCollectionView({
     try {
       await api.deleteCitationCollectionItem(collection.id, itemId);
       onCollectionsChanged();
-      onNotify('Removed item from collection');
+      onNotify('Removed citation from collection');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not remove item');
+      onNotify(err instanceof Error ? err.message : 'Could not remove citation');
     }
   }
 
@@ -130,8 +128,6 @@ export function InlineCitationCollectionView({
   );
 
   const exportItems = selectedItems.length > 0 ? selectedItems : filteredItems;
-  const allFilteredSelected =
-    filteredItems.length > 0 && filteredItems.every((item) => selectedItemIds.has(item.id));
 
   function toggleItemSelection(itemId: string) {
     setSelectedItemIds((prev) => {
@@ -145,52 +141,19 @@ export function InlineCitationCollectionView({
     });
   }
 
-  function toggleSelectAll() {
-    if (allFilteredSelected) {
-      setSelectedItemIds(new Set());
-    } else {
-      setSelectedItemIds(new Set(filteredItems.map((i) => i.id)));
-    }
-  }
-
-  async function handleCopySingleItem(itemId: string) {
-    if (!activeTemplate) return;
-    const item = collection.items.find((i) => i.id === itemId);
-    if (!item) return;
-    try {
-      const [formatted] = await formatCitationsResolved([item], activeTemplate);
-      const ok = await copyTextToClipboard(formatted || item.title);
-      if (ok) {
-        setCopiedId(item.id);
-        setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1500);
-      } else {
-        onNotify('Could not copy citation to clipboard');
-      }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not format citation');
-    }
-  }
-
   async function handleCiteAll() {
     if (!activeTemplate || exportItems.length === 0) return;
-    setCopyingAll(true);
-    try {
-      const text = await formatCitationListResolved(exportItems, activeTemplate);
-      const ok = await copyTextToClipboard(text);
-      if (!ok) {
-        onNotify('Could not copy citations to clipboard');
-        return;
-      }
-      setCopiedAll(true);
-      setTimeout(() => setCopiedAll(false), 1800);
-      onNotify(
-        `Copied ${exportItems.length} ${exportItems.length === 1 ? 'citation' : 'citations'} (${activeTemplate.name})`
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not format citations');
-    } finally {
-      setCopyingAll(false);
+    const text = formatCitationListPlainText(exportItems, activeTemplate);
+    const ok = await copyTextToClipboard(text);
+    if (!ok) {
+      onNotify('Could not copy citations to clipboard');
+      return;
     }
+    setCopiedAll(true);
+    setTimeout(() => setCopiedAll(false), 1800);
+    onNotify(
+      `Copied ${exportItems.length} ${exportItems.length === 1 ? 'citation' : 'citations'} (${activeTemplate.name})`
+    );
   }
 
   function handleExport(ext: 'bib' | 'ris') {
@@ -207,15 +170,6 @@ export function InlineCitationCollectionView({
       {/* Toolbar */}
       <div className="px-6 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-4 shrink-0">
         <div className="min-w-0 flex items-center gap-3">
-          {filteredItems.length > 0 && (
-            <input
-              type="checkbox"
-              checked={allFilteredSelected}
-              aria-label="Select all items in collection"
-              onChange={toggleSelectAll}
-              className="rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
-            />
-          )}
           <Bookmark className="w-4 h-4 text-blue-900 shrink-0" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -223,7 +177,7 @@ export function InlineCitationCollectionView({
                 {collection.name}
               </h2>
               <span className="text-xs text-slate-500 font-mono tabular-nums shrink-0">
-                · {collection.items.length} {collection.items.length === 1 ? 'item' : 'items'}
+                · {collection.items.length} {collection.items.length === 1 ? 'citation' : 'citations'}
               </span>
             </div>
             {collection.description && (
@@ -240,7 +194,7 @@ export function InlineCitationCollectionView({
               type="search"
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="Filter collection..."
+              placeholder="Filter citations..."
               className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-blue-900"
             />
           </div>
@@ -248,7 +202,7 @@ export function InlineCitationCollectionView({
           <select
             value={activeTemplate?.id || ''}
             onChange={(e) => setSelectedTemplateId(e.target.value)}
-            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 max-w-[180px]"
+            className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700"
           >
             {templates.map((t) => (
               <option key={t.id} value={t.id}>
@@ -259,18 +213,16 @@ export function InlineCitationCollectionView({
 
           <button
             type="button"
-            disabled={exportItems.length === 0 || copyingAll}
-            onClick={() => void handleCiteAll()}
+            disabled={exportItems.length === 0}
+            onClick={handleCiteAll}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             {copiedAll ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
             {copiedAll
               ? 'Copied'
-              : copyingAll
-                ? 'Formatting...'
-                : selectedItems.length > 0
-                  ? `Cite Selected (${selectedItems.length})`
-                  : `Cite All (${filteredItems.length})`}
+              : selectedItems.length > 0
+                ? `Cite Selected (${selectedItems.length})`
+                : `Cite All (${filteredItems.length})`}
           </button>
 
           <button
@@ -297,7 +249,7 @@ export function InlineCitationCollectionView({
             type="button"
             onClick={() => setConfirmDeleteOpen(true)}
             title="Delete collection"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
             Delete
@@ -305,17 +257,17 @@ export function InlineCitationCollectionView({
         </div>
       </div>
 
-      {/* Items (aligned with main library row density; no plain-text <pre> preview box) */}
+      {/* Items */}
       <div className="flex-1 overflow-y-auto">
         {collection.items.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center p-10 text-center max-w-md mx-auto">
             <Bookmark className="w-9 h-9 text-slate-300 mb-3" />
             <h3 className="font-display text-base font-semibold text-slate-900">
-              No items in this collection yet
+              No citations in this collection yet
             </h3>
             <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-              Save citations from Scholar Search or drag &amp; drop library papers onto this
-              collection in the sidebar.
+              Save citations from Scholar Search or add existing library papers using the Cite tab
+              or batch selection bar.
             </p>
             <button
               type="button"
@@ -327,44 +279,48 @@ export function InlineCitationCollectionView({
           </div>
         ) : filteredItems.length === 0 ? (
           <div className="p-10 text-center text-xs text-slate-500">
-            No items match &ldquo;{filterQuery}&rdquo;.
+            No saved citations match &ldquo;{filterQuery}&rdquo;.
           </div>
         ) : (
           <div className="divide-y divide-slate-200">
             {filteredItems.map((item) => {
+              const formatted = activeTemplate
+                ? formatPaperCitation(item, activeTemplate)
+                : item.title;
               const safeUrl = toSafeHttpUrl(item.landingUrl);
               const isChecked = selectedItemIds.has(item.id);
               return (
                 <div
                   key={item.id}
-                  onClick={() => {
-                    if (item.paperId) onOpenLinkedPaper(item.paperId);
-                  }}
-                  className={`px-6 py-3.5 transition-colors flex items-start justify-between gap-4 ${
-                    item.paperId ? 'cursor-pointer' : ''
-                  } ${isChecked ? 'bg-blue-50/40 hover:bg-blue-50/70' : 'hover:bg-slate-50'}`}
+                  className={`px-6 py-4 space-y-2.5 transition-colors ${
+                    isChecked ? 'bg-blue-50/40' : 'hover:bg-slate-50/50'
+                  }`}
                 >
-                  <div className="flex items-start gap-3 min-w-0 flex-1">
-                    <input
-                      type="checkbox"
-                      checked={isChecked}
-                      aria-label={`Select ${item.title}`}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={() => toggleItemSelection(item.id)}
-                      className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold text-slate-900 leading-snug truncate">
-                        {item.title}
-                      </h3>
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        aria-label={`Select ${item.title}`}
+                        onChange={() => toggleItemSelection(item.id)}
+                        className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <h3 className="text-sm font-semibold text-slate-900 leading-snug">
+                          {item.title}
+                        </h3>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
                         <span>{formatAuthorsSummary(item.authors)}</span>
-                        <span className="text-slate-300" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="font-mono tabular-nums text-slate-700">
-                          {item.year || 'n.d.'}
-                        </span>
+                        {item.year && (
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="font-mono tabular-nums text-slate-700">
+                              {item.year}
+                            </span>
+                          </>
+                        )}
                         {item.venue && (
                           <>
                             <span className="text-slate-300" aria-hidden="true">
@@ -385,53 +341,64 @@ export function InlineCitationCollectionView({
                     </div>
                   </div>
 
-                  <div
-                    className="flex items-center gap-2 shrink-0 pt-0.5"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {item.paperId && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      {item.paperId && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenLinkedPaper(item.paperId!)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded cursor-pointer"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                          Open PDF
+                        </button>
+                      )}
+                      {safeUrl && (
+                        <a
+                          href={safeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open publisher site"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded"
+                        >
+                          Publisher
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
                       <button
                         type="button"
-                        onClick={() => onOpenLinkedPaper(item.paperId!)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded whitespace-nowrap shrink-0 cursor-pointer"
+                        onClick={() => {
+                          void copyTextToClipboard(formatted).then((ok) => {
+                            if (ok) {
+                              setCopiedId(item.id);
+                              setTimeout(() => setCopiedId(null), 1500);
+                            } else {
+                              onNotify('Could not copy citation to clipboard');
+                            }
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
                       >
-                        <BookOpen className="w-3.5 h-3.5" />
-                        Open PDF
+                        {copiedId === item.id ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        Copy
                       </button>
-                    )}
-                    {safeUrl && (
-                      <a
-                        href={safeUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title="Open publisher site"
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded whitespace-nowrap shrink-0"
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveItem(item.id)}
+                        title="Remove from collection"
+                        className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
                       >
-                        Publisher
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void handleCopySingleItem(item.id)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {copiedId === item.id ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                      {copiedId === item.id ? 'Copied' : 'Copy'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveItem(item.id)}
-                      title="Remove from collection"
-                      className="p-1.5 text-slate-400 hover:text-red-700 rounded cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
+
+                  <pre className="p-3 bg-slate-50 border border-slate-200 rounded-md text-xs font-mono text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                    {formatted}
+                  </pre>
                 </div>
               );
             })}
@@ -442,7 +409,7 @@ export function InlineCitationCollectionView({
       <ConfirmDialog
         open={confirmDeleteOpen}
         title="Delete Collection"
-        description={`Delete "${collection.name}" and its ${collection.items.length} saved item${collection.items.length === 1 ? '' : 's'}? Linked PDF papers in your library will not be deleted.`}
+        description={`Delete "${collection.name}" and its ${collection.items.length} saved citation${collection.items.length === 1 ? '' : 's'}? Linked PDF papers in your library will not be deleted.`}
         confirmLabel="Delete Collection"
         busy={deletingCollection}
         onConfirm={() => void handleDeleteCollection()}

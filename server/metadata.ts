@@ -327,12 +327,11 @@ async function lookupCrossrefByQuery(titleQuery: string): Promise<Partial<Extrac
 
 export async function extractWithGemini(
   pdfText: string,
-  originalFilename: string,
-  geminiApiKey?: string | null
+  originalFilename: string
 ): Promise<Partial<ExtractedMetadata>> {
-  const apiKey = geminiApiKey?.trim();
-  if (!apiKey) {
-    throw new Error('Personal Gemini API key is not configured in your Settings');
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY is not configured on the server');
   }
 
   const ai = new GoogleGenAI({
@@ -421,8 +420,7 @@ export async function extractMetadataFromPdf(
   filePath: string,
   originalFilename: string,
   settings: LibrarySettings,
-  forceMode?: 'primary' | 'gemini',
-  geminiApiKey?: string | null
+  forceMode?: 'primary' | 'gemini'
 ): Promise<ExtractedMetadata> {
   let pageCount: number | null = null;
   let infoTitle = '';
@@ -487,20 +485,13 @@ export async function extractMetadataFromPdf(
 
   const missingCoreFields = !title || title === 'Untitled Document' || authors.length === 0 || !year;
 
-  const hasPersonalGeminiKey = Boolean(geminiApiKey && geminiApiKey.trim().length > 0);
-
-  // Optional Gemini AI fallback (or explicit AI re-extraction) using the user's personal API key
+  // Optional Gemini AI fallback (or explicit AI re-extraction)
   if (
-    hasPersonalGeminiKey &&
-    (forceMode === 'gemini' ||
-      (settings.enableGeminiFallback && missingCoreFields && text.trim().length > 40))
+    settings.geminiConfigured &&
+    (forceMode === 'gemini' || (settings.enableGeminiFallback && missingCoreFields && text.trim().length > 40))
   ) {
     try {
-      const aiData = await extractWithGemini(
-        text || originalFilename,
-        originalFilename,
-        geminiApiKey
-      );
+      const aiData = await extractWithGemini(text || originalFilename, originalFilename);
       if (aiData.title) title = aiData.title;
       if (aiData.authors && aiData.authors.length > 0) authors = aiData.authors;
       if (aiData.year) year = aiData.year;

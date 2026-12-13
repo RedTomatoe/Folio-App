@@ -10,11 +10,10 @@ export function createOrBatchNotification(params: {
   actorUserId: string;
   actorUsername: string;
   type: NotificationType;
-  paperId: string | null;
+  paperId: string;
   paperTitle: string;
   commentId?: string | null;
   groupName?: string;
-  milestoneSummary?: string;
 }): void {
   const {
     recipientUserId,
@@ -25,7 +24,6 @@ export function createOrBatchNotification(params: {
     paperTitle,
     commentId = null,
     groupName,
-    milestoneSummary,
   } = params;
 
   if (!recipientUserId || recipientUserId === actorUserId) return;
@@ -81,8 +79,6 @@ export function createOrBatchNotification(params: {
       summary = `@${actorUsername} shared ${nextCount} papers with you (latest: "${shortTitle}")`;
     } else if (type === 'group_reading_now') {
       summary = `@${actorUsername} updated Reading Now${groupName ? ` in ${groupName}` : ''} (${nextCount} updates · latest: "${shortTitle}")`;
-    } else if (type === 'supervisor_milestone') {
-      summary = `@${actorUsername} updated ${nextCount} supervision deadlines (latest: "${shortTitle}")`;
     } else if (existingAnyUnread.paper_id === paperId) {
       summary = `@${actorUsername} mentioned you ${nextCount} times on "${shortTitle}"`;
     } else {
@@ -106,9 +102,7 @@ export function createOrBatchNotification(params: {
       ? `@${actorUsername} shared "${shortTitle}" with you`
       : type === 'group_reading_now'
         ? `@${actorUsername} set Reading Now${groupName ? ` in ${groupName}` : ''}: "${shortTitle}"`
-        : type === 'supervisor_milestone'
-          ? milestoneSummary || `@${actorUsername} set a deadline: "${shortTitle}"`
-          : `@${actorUsername} mentioned you in a comment on "${shortTitle}"`;
+        : `@${actorUsername} mentioned you in a comment on "${shortTitle}"`;
 
   db.prepare(
     `INSERT INTO notifications (

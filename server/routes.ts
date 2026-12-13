@@ -17,34 +17,22 @@ import {
   normalizeRecoveryCode,
   requireAdmin,
   requireAuth,
-  requireSupervisorOrAdmin,
   verifyPassword,
 } from './auth.ts';
 import { INBOX_DIR, LIBRARY_DIR, resolveInside } from './config.ts';
 import {
   ALL_MEMBERS_GROUP_ID,
   ALLOWED_AVATARS,
-  USER_PUBLIC_SELECT,
-  clearUserGeminiApiKey,
   db,
   getSettings,
-  getUserGeminiApiKey,
   getUserOrganizationSettings,
   mapUserRowToPublic,
   normalizeAvatarId,
   normalizeFolderStructure,
   normalizeNamingPattern,
-  setUserGeminiApiKey,
   type RawUserRow,
   updateSettings,
 } from './db.ts';
-import {
-  fetchZoteroCslStyle,
-  formatCitationsWithCsl,
-  searchZoteroStyles,
-  validateAndInspectCslXml,
-} from './csl.ts';
-import { assertSafePublicUrl, fetchAndParseRssFeed } from './rss.ts';
 import {
   getUserBadgesSummary,
   listAllBadgeDefinitions,
@@ -76,7 +64,6 @@ import { cleanupEmptyParentDirs, placeFileInLibrary } from './organizer.ts';
 import { searchScholarlyPapers } from './scholar.ts';
 import type {
   AcademicAvatarId,
-  AcademicDegree,
   Author,
   AuthorCitationStyle,
   BadgeCategory,
@@ -86,9 +73,7 @@ import type {
   BinPaperRecord,
   CitationCollection,
   CitationCollectionItem,
-  CitationSource,
   CitationTemplate,
-  CitationTemplateSourceType,
   CommentMention,
   FolderStructure,
   GroupBoard,
@@ -107,20 +92,7 @@ import type {
   PaperVisibility,
   PasswordResetRequestItem,
   PdfHighlight,
-  RssEntry,
-  RssFeed,
   SharePermission,
-  StudentAssignedPaper,
-  StudentSupervisionOverview,
-  SupervisionRelationship,
-  SupervisorAssignablePaper,
-  SupervisorBrief,
-  SupervisorMilestone,
-  SupervisorMilestoneCategory,
-  SupervisorMilestoneStatus,
-  SupervisorOption,
-  SupervisorOverviewResponse,
-  SupervisorStudentRecord,
   TagItem,
   UserDriveSettings,
   UserMessage,
@@ -183,7 +155,11 @@ interface RawPaperRow {
   updated_at: string;
 }
 
-const USER_PUBLIC_COLUMNS = USER_PUBLIC_SELECT;
+const USER_PUBLIC_COLUMNS = `
+  id, username, display_name, email, role, is_active,
+  avatar_id, default_citation_template_id, default_collection,
+  folder_structure, naming_pattern, created_at
+`;
 
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
@@ -903,11 +879,8 @@ export function createApiRouter(): Router {
     let nextCitationTemplateId = user.defaultCitationTemplateId;
     if (defaultCitationTemplateId !== undefined) {
       const tpl = db
-        .prepare(
-          `SELECT id FROM citation_templates
-           WHERE id = ? AND (is_built_in = 1 OR created_by_user_id IS NULL OR created_by_user_id = ?)`
-        )
-        .get(defaultCitationTemplateId, user.id);
+        .prepare('SELECT id FROM citation_templates WHERE id = ?')
+        .get(defaultCitationTemplateId);
       if (!tpl) {
         res.status(400).json({ error: 'Selected default citation format does not exist' });
         return;
@@ -995,49 +968,6 @@ export function createApiRouter(): Router {
       req.user!.id
     );
     res.json({ recoveryKey });
-  });
-
-  // ---------------- PERSONAL GEMINI API KEY ----------------
-  router.get('/auth/gemini-key', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    res.json({
-      configured: user.geminiConfigured,
-      hint: user.geminiKeyHint,
-    });
-  });
-
-  router.put('/auth/gemini-key', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const rawKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-    if (!rawKey || rawKey.length < 20 || /\s/.test(rawKey)) {
-      res.status(400).json({ error: 'Please enter a valid Gemini API key' });
-      return;
-    }
-
-    const hint = setUserGeminiApiKey(user.id, rawKey);
-    const updatedRow = db
-      .prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
-      .get(user.id) as RawUserRow;
-
-    res.json({
-      configured: true,
-      hint,
-      user: mapUserRowToPublic(updatedRow),
-    });
-  });
-
-  router.delete('/auth/gemini-key', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    clearUserGeminiApiKey(user.id);
-    const updatedRow = db
-      .prepare(`SELECT ${USER_PUBLIC_COLUMNS} FROM users WHERE id = ?`)
-      .get(user.id) as RawUserRow;
-
-    res.json({
-      configured: false,
-      hint: '',
-      user: mapUserRowToPublic(updatedRow),
-    });
   });
 
   router.post('/auth/recover-password', (req, res) => {
@@ -1230,9 +1160,7 @@ export function createApiRouter(): Router {
       .prepare(
         `SELECT u.id, u.username, u.display_name, u.email, u.role, u.is_active,
                 u.avatar_id, u.default_citation_template_id, u.default_collection,
-                u.folder_structure, u.naming_pattern, u.gemini_key_hint,
-                CASE WHEN u.encrypted_gemini_key IS NOT NULL AND u.encrypted_gemini_key != '' THEN 1 ELSE 0 END AS has_gemini_key,
-                u.created_at,
+                u.folder_structure, u.naming_pattern, u.created_at,
                 (SELECT COUNT(*) FROM papers p WHERE p.owner_id = u.id AND p.deleted_at IS NULL) AS paper_count
          FROM users u
          ORDER BY u.created_at ASC`
@@ -1254,8 +1182,7 @@ export function createApiRouter(): Router {
     const cleanUsername = (username || '').trim().toLowerCase();
     const cleanDisplay = (displayName || '').trim();
     const cleanEmail = (email || '').trim().toLowerCase();
-    const assignedRole: UserRole =
-      role === 'admin' ? 'admin' : role === 'supervisor' ? 'supervisor' : 'member';
+    const assignedRole: UserRole = role === 'admin' ? 'admin' : 'member';
 
     if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
       res.status(400).json({
@@ -1389,8 +1316,7 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const nextRole: UserRole =
-      role === 'admin' || role === 'supervisor' || role === 'member' ? role : existing.role;
+    const nextRole: UserRole = role === 'admin' || role === 'member' ? role : existing.role;
     const nextActive = typeof isActive === 'boolean' ? (isActive ? 1 : 0) : existing.is_active;
 
     if (existing.role === 'admin' && (nextRole !== 'admin' || nextActive === 0)) {
@@ -1484,18 +1410,14 @@ export function createApiRouter(): Router {
     const yearFilter = typeof req.query.year === 'string' && req.query.year ? Number(req.query.year) : null;
     const tagFilter = typeof req.query.tag === 'string' ? req.query.tag.trim() : '';
     const folderFilter = typeof req.query.folder === 'string' ? req.query.folder.trim() : '';
-    const minRatingRaw = typeof req.query.minRating === 'string' ? req.query.minRating.trim() : '';
-    const readStatus = typeof req.query.readStatus === 'string' ? req.query.readStatus.trim() : '';
-    const needsReviewRaw =
-      typeof req.query.needsReview === 'string' ? req.query.needsReview.trim() : '';
     const sort = typeof req.query.sort === 'string' ? req.query.sort : 'addedAt';
 
     const whereClauses: string[] = ['p.deleted_at IS NULL'];
     const params: unknown[] = [];
 
-    // Strict per-user access control boundary + per-user dismissal exclusion
+    // Strict per-user access control boundary (even admins only see their own or shared papers)
     whereClauses.push(
-      `((p.owner_id = ?
+      `(p.owner_id = ?
         OR p.visibility = 'shared_all'
         OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
         OR EXISTS (
@@ -1510,10 +1432,9 @@ export function createApiRouter(): Router {
               grp.is_all_members = 1
               OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = grp.id AND gm.user_id = ?)
             )
-        ))
-        AND (p.owner_id = ? OR NOT EXISTS (SELECT 1 FROM paper_dismissals pd WHERE pd.paper_id = p.id AND pd.user_id = ?)))`
+        ))`
     );
-    params.push(user.id, user.id, user.id, user.id, user.id, user.id);
+    params.push(user.id, user.id, user.id, user.id);
 
     if (scope === 'mine') {
       whereClauses.push('p.owner_id = ?');
@@ -1555,24 +1476,6 @@ export function createApiRouter(): Router {
         'EXISTS (SELECT 1 FROM paper_reads pr_f WHERE pr_f.paper_id = p.id AND pr_f.user_id = ?)'
       );
       params.push(user.id);
-    }
-
-    if (readStatus === 'read') {
-      whereClauses.push(
-        'EXISTS (SELECT 1 FROM paper_reads pr_rs WHERE pr_rs.paper_id = p.id AND pr_rs.user_id = ?)'
-      );
-      params.push(user.id);
-    } else if (readStatus === 'unread') {
-      whereClauses.push(
-        'NOT EXISTS (SELECT 1 FROM paper_reads pr_rs WHERE pr_rs.paper_id = p.id AND pr_rs.user_id = ?)'
-      );
-      params.push(user.id);
-    }
-
-    if (needsReviewRaw === 'true') {
-      whereClauses.push('p.needs_review = 1');
-    } else if (needsReviewRaw === 'false') {
-      whereClauses.push('p.needs_review = 0');
     }
 
     if (yearFilter && !Number.isNaN(yearFilter)) {
@@ -1646,17 +1549,7 @@ export function createApiRouter(): Router {
       )
       .all(user.id, ...params) as RawPaperRow[];
 
-    let hydrated = rows.map((r) => hydratePaper(r, user));
-
-    if (minRatingRaw === 'unrated') {
-      hydrated = hydrated.filter((p) => p.ratingSummary.count === 0);
-    } else if (minRatingRaw) {
-      const minVal = Number(minRatingRaw);
-      if (!Number.isNaN(minVal) && minVal > 0) {
-        hydrated = hydrated.filter((p) => (p.ratingSummary.avgOverall ?? 0) >= minVal);
-      }
-    }
-
+    const hydrated = rows.map((r) => hydratePaper(r, user));
     if (sort === 'rating') {
       hydrated.sort(
         (a, b) =>
@@ -1691,9 +1584,8 @@ export function createApiRouter(): Router {
             )
         )
       )
-      AND (p.owner_id = ? OR NOT EXISTS (SELECT 1 FROM paper_dismissals pd WHERE pd.paper_id = p.id AND pd.user_id = ?))
     )`;
-    const accessParams = [user.id, user.id, user.id, user.id, user.id, user.id];
+    const accessParams = [user.id, user.id, user.id, user.id];
 
     const accessible = db
       .prepare(
@@ -1978,87 +1870,6 @@ export function createApiRouter(): Router {
     })();
 
     res.json({ restoredCount, skippedConflict });
-  });
-
-  // ---------------- SHARED PAPER DISMISSAL / SELF-UNSHARE ----------------
-  router.delete('/papers/:id/shares/self', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const paperId = String(req.params.id);
-    const existing = db
-      .prepare('SELECT id, owner_id, deleted_at FROM papers WHERE id = ?')
-      .get(paperId) as { id: string; owner_id: string; deleted_at: string | null } | undefined;
-
-    if (!existing || existing.deleted_at !== null) {
-      res.status(404).json({ error: 'Paper not found' });
-      return;
-    }
-    if (existing.owner_id === user.id) {
-      res.status(400).json({ error: 'Use Move to Bin to remove papers you own' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    db.transaction(() => {
-      db.prepare('DELETE FROM paper_shares WHERE paper_id = ? AND user_id = ?').run(
-        paperId,
-        user.id
-      );
-      db.prepare(
-        `INSERT INTO paper_dismissals (paper_id, user_id, dismissed_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(paper_id, user_id) DO UPDATE SET dismissed_at = excluded.dismissed_at`
-      ).run(paperId, user.id, now);
-      db.prepare('DELETE FROM paper_favourites WHERE paper_id = ? AND user_id = ?').run(
-        paperId,
-        user.id
-      );
-    })();
-
-    res.json({ ok: true });
-  });
-
-  router.post('/papers/batch/dismiss', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const { paperIds } = req.body as { paperIds?: string[] };
-    if (!Array.isArray(paperIds) || paperIds.length === 0) {
-      res.status(400).json({ error: 'Select at least one paper' });
-      return;
-    }
-    const cleanIds = Array.from(
-      new Set(paperIds.filter((id): id is string => typeof id === 'string' && id.length > 0))
-    ).slice(0, 200);
-
-    const now = new Date().toISOString();
-    const checkPaper = db.prepare(
-      'SELECT id, owner_id FROM papers WHERE id = ? AND deleted_at IS NULL'
-    );
-    const delShare = db.prepare('DELETE FROM paper_shares WHERE paper_id = ? AND user_id = ?');
-    const insDismiss = db.prepare(
-      `INSERT INTO paper_dismissals (paper_id, user_id, dismissed_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(paper_id, user_id) DO UPDATE SET dismissed_at = excluded.dismissed_at`
-    );
-    const delFav = db.prepare('DELETE FROM paper_favourites WHERE paper_id = ? AND user_id = ?');
-
-    let dismissedCount = 0;
-    let skippedOwned = 0;
-
-    db.transaction(() => {
-      for (const pid of cleanIds) {
-        const row = checkPaper.get(pid) as { id: string; owner_id: string } | undefined;
-        if (!row) continue;
-        if (row.owner_id === user.id) {
-          skippedOwned++;
-          continue;
-        }
-        delShare.run(pid, user.id);
-        insDismiss.run(pid, user.id, now);
-        delFav.run(pid, user.id);
-        dismissedCount++;
-      }
-    })();
-
-    res.json({ dismissedCount, skippedOwned });
   });
 
   router.post('/papers/:id/restore', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -2555,7 +2366,6 @@ export function createApiRouter(): Router {
     }
 
     if (nextVisibility === 'shared_all' && existing.visibility !== 'shared_all') {
-      db.prepare('DELETE FROM paper_dismissals WHERE paper_id = ?').run(paperId);
       const prevShareRows = db
         .prepare('SELECT user_id FROM paper_shares WHERE paper_id = ?')
         .all(paperId) as Array<{ user_id: string }>;
@@ -2614,12 +2424,9 @@ export function createApiRouter(): Router {
     const mode = req.body?.mode === 'gemini' ? 'gemini' : 'primary';
     const settings = getSettings();
     const ownerSettings = getUserOrganizationSettings(existing.owner_id);
-    const personalGeminiKey = getUserGeminiApiKey(user.id);
 
-    if (mode === 'gemini' && !personalGeminiKey) {
-      res.status(400).json({
-        error: 'Add your personal Gemini API key in Settings before using AI metadata extraction',
-      });
+    if (mode === 'gemini' && !settings.geminiConfigured) {
+      res.status(400).json({ error: 'GEMINI_API_KEY is not configured on the server' });
       return;
     }
 
@@ -2634,8 +2441,7 @@ export function createApiRouter(): Router {
         currentAbs,
         existing.original_filename,
         settings,
-        mode,
-        personalGeminiKey
+        mode
       );
 
       const nextFilePath = placeFileInLibrary(
@@ -2795,12 +2601,6 @@ export function createApiRouter(): Router {
         paperId
       );
       db.prepare('DELETE FROM paper_shares WHERE paper_id = ?').run(paperId);
-      if (nextVisibility === 'shared_all' && existing.visibility !== 'shared_all') {
-        db.prepare('DELETE FROM paper_dismissals WHERE paper_id = ?').run(paperId);
-      }
-      const clearDismissal = db.prepare(
-        'DELETE FROM paper_dismissals WHERE paper_id = ? AND user_id = ?'
-      );
       const insertShare = db.prepare(
         `INSERT OR REPLACE INTO paper_shares (paper_id, user_id, permission, shared_by_user_id, created_at)
          VALUES (?, ?, ?, ?, ?)`
@@ -2813,7 +2613,6 @@ export function createApiRouter(): Router {
         if (!targetUser) continue;
         const perm: SharePermission = s.permission === 'edit' ? 'edit' : 'read';
         insertShare.run(paperId, s.userId, perm, user.id, now);
-        clearDismissal.run(paperId, s.userId);
         if (existing.visibility !== 'shared_all' && !prevShareUserIds.has(s.userId)) {
           newlySharedUserIds.push(s.userId);
         }
@@ -3057,16 +2856,12 @@ export function createApiRouter(): Router {
         'INSERT OR IGNORE INTO comment_mentions (comment_id, mentioned_user_id) VALUES (?, ?)'
       );
 
-      const clearDismissal = db.prepare(
-        'DELETE FROM paper_dismissals WHERE paper_id = ? AND user_id = ?'
-      );
       for (const handle of handles) {
         const u = findUser.get(handle) as
           | { id: string; username: string; display_name: string }
           | undefined;
         if (u) {
           insertMention.run(commentId, u.id);
-          clearDismissal.run(paperId, u.id);
           matchedUsers.push({
             userId: u.id,
             username: u.username,
@@ -3196,217 +2991,24 @@ export function createApiRouter(): Router {
     res.json(rows);
   });
 
-  // ---------------- CITATION TEMPLATES & ZOTERO CSL IMPORT ----------------
-  router.get('/citations/templates', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
+  // ---------------- CITATION TEMPLATES ----------------
+  router.get('/citations/templates', requireAuth, (_req, res) => {
     const rows = db
       .prepare(
         `SELECT id, name, description, format_string AS formatString,
                 et_al_threshold AS etAlThreshold, author_style AS authorStyle,
-                is_built_in AS isBuiltIn, source_type AS sourceType,
-                zotero_style_id AS zoteroStyleId, created_at AS createdAt
+                is_built_in AS isBuiltIn, created_at AS createdAt
          FROM citation_templates
-         WHERE is_built_in = 1 OR created_by_user_id IS NULL OR created_by_user_id = ?
          ORDER BY is_built_in DESC, name COLLATE NOCASE ASC`
       )
-      .all(user.id) as Array<{
-      id: string;
-      name: string;
-      description: string;
-      formatString: string;
-      etAlThreshold: number;
-      authorStyle: AuthorCitationStyle;
-      isBuiltIn: number;
-      sourceType: CitationTemplateSourceType;
-      zoteroStyleId: string;
-      createdAt: string;
-    }>;
+      .all() as Array<Omit<CitationTemplate, 'isBuiltIn'> & { isBuiltIn: number }>;
 
     res.json(
-      rows.map(
-        (r): CitationTemplate => ({
-          id: r.id,
-          name: r.name,
-          description: r.description,
-          formatString: r.formatString,
-          etAlThreshold: r.etAlThreshold,
-          authorStyle: r.authorStyle,
-          isBuiltIn: Boolean(r.isBuiltIn),
-          sourceType: r.sourceType || (r.isBuiltIn ? 'builtin' : 'template'),
-          ...(r.zoteroStyleId ? { zoteroStyleId: r.zoteroStyleId } : {}),
-          createdAt: r.createdAt,
-        })
-      )
+      rows.map((r) => ({
+        ...r,
+        isBuiltIn: Boolean(r.isBuiltIn),
+      }))
     );
-  });
-
-  router.get('/citations/zotero/search', requireAuth, async (req, res) => {
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    try {
-      const results = await searchZoteroStyles(q, 30);
-      res.json(results);
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to reach Zotero Style Repository',
-      });
-    }
-  });
-
-  router.post('/citations/csl/import-zotero', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const { styleId, title } = req.body as { styleId?: string; title?: string };
-    if (!styleId?.trim()) {
-      res.status(400).json({ error: 'Zotero style identifier is required' });
-      return;
-    }
-
-    try {
-      const imported = await fetchZoteroCslStyle(styleId, title || '');
-      const id = crypto.randomUUID();
-      const now = new Date().toISOString();
-
-      db.prepare(
-        `INSERT INTO citation_templates
-         (id, name, description, format_string, et_al_threshold, author_style, is_built_in,
-          source_type, csl_xml, zotero_style_id, created_by_user_id, created_at)
-         VALUES (?, ?, ?, '{authors} ({year}). {title}.', 3, 'custom', 0, 'zotero', ?, ?, ?, ?)`
-      ).run(
-        id,
-        imported.title,
-        imported.summary,
-        imported.cslXml,
-        imported.styleId,
-        user.id,
-        now
-      );
-
-      res.status(201).json({
-        id,
-        name: imported.title,
-        description: imported.summary,
-        formatString: '{authors} ({year}). {title}.',
-        etAlThreshold: 3,
-        authorStyle: 'custom',
-        isBuiltIn: false,
-        sourceType: 'zotero',
-        zoteroStyleId: imported.styleId,
-        createdAt: now,
-      } satisfies CitationTemplate);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to import Zotero CSL style',
-      });
-    }
-  });
-
-  router.post('/citations/csl/upload', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const { name, cslXml } = req.body as { name?: string; cslXml?: string };
-    if (!cslXml || typeof cslXml !== 'string') {
-      res.status(400).json({ error: 'CSL XML file content is required' });
-      return;
-    }
-
-    try {
-      const inspected = validateAndInspectCslXml(cslXml, (name || '').trim());
-      if (inspected.dependentParentUrl) {
-        throw new Error(
-          'This .csl file is a dependent style alias; please import the independent parent style via Zotero search'
-        );
-      }
-
-      // Verify compile on sample item
-      formatCitationsWithCsl(cslXml, [
-        {
-          title: 'Verification Sample Article',
-          authors: [{ first: 'Ada', last: 'Lovelace' }],
-          year: 2024,
-          venue: 'Journal of Computing',
-          volume: '12',
-          issue: '3',
-          pages: '10-20',
-          doi: '10.1000/test',
-        },
-      ]);
-
-      const finalName = (name || '').trim() || inspected.title;
-      const finalDescription =
-        inspected.summary || 'Custom uploaded Citation Style Language (.csl) style';
-      const id = crypto.randomUUID();
-      const now = new Date().toISOString();
-
-      db.prepare(
-        `INSERT INTO citation_templates
-         (id, name, description, format_string, et_al_threshold, author_style, is_built_in,
-          source_type, csl_xml, zotero_style_id, created_by_user_id, created_at)
-         VALUES (?, ?, ?, '{authors} ({year}). {title}.', 3, 'custom', 0, 'upload', ?, '', ?, ?)`
-      ).run(id, finalName, finalDescription, cslXml.trim(), user.id, now);
-
-      res.status(201).json({
-        id,
-        name: finalName,
-        description: finalDescription,
-        formatString: '{authors} ({year}). {title}.',
-        etAlThreshold: 3,
-        authorStyle: 'custom',
-        isBuiltIn: false,
-        sourceType: 'upload',
-        createdAt: now,
-      } satisfies CitationTemplate);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Invalid .csl file',
-      });
-    }
-  });
-
-  router.post('/citations/format', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const { templateId, sources } = req.body as {
-      templateId?: string;
-      sources?: CitationSource[];
-    };
-    if (!templateId || !Array.isArray(sources)) {
-      res.status(400).json({ error: 'templateId and sources array are required' });
-      return;
-    }
-
-    const row = db
-      .prepare(
-        `SELECT id, source_type, csl_xml, is_built_in, created_by_user_id
-         FROM citation_templates
-         WHERE id = ? AND (is_built_in = 1 OR created_by_user_id IS NULL OR created_by_user_id = ?)`
-      )
-      .get(templateId, user.id) as
-      | {
-          id: string;
-          source_type: CitationTemplateSourceType;
-          csl_xml: string;
-          is_built_in: number;
-          created_by_user_id: string | null;
-        }
-      | undefined;
-
-    if (!row) {
-      res.status(404).json({ error: 'Citation template not found' });
-      return;
-    }
-
-    const boundedSources = sources.slice(0, 500);
-    if ((row.source_type === 'zotero' || row.source_type === 'upload') && row.csl_xml) {
-      try {
-        const citations = formatCitationsWithCsl(row.csl_xml, boundedSources);
-        res.json({ citations, useClientFormatter: false });
-        return;
-      } catch (err) {
-        res.status(500).json({
-          error: err instanceof Error ? err.message : 'Failed to render CSL citations',
-        });
-        return;
-      }
-    }
-
-    res.json({ citations: [], useClientFormatter: true });
   });
 
   router.post('/citations/templates', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -3431,8 +3033,8 @@ export function createApiRouter(): Router {
 
     db.prepare(
       `INSERT INTO citation_templates
-       (id, name, description, format_string, et_al_threshold, author_style, is_built_in, source_type, created_by_user_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, 'template', ?, ?)`
+       (id, name, description, format_string, et_al_threshold, author_style, is_built_in, created_by_user_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
     ).run(id, name.trim(), (description || '').trim(), formatString, threshold, style, req.user!.id, now);
 
     res.status(201).json({
@@ -3443,9 +3045,8 @@ export function createApiRouter(): Router {
       etAlThreshold: threshold,
       authorStyle: style,
       isBuiltIn: false,
-      sourceType: 'template',
       createdAt: now,
-    } satisfies CitationTemplate);
+    });
   });
 
   router.patch('/citations/templates/:id', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -3497,8 +3098,7 @@ export function createApiRouter(): Router {
       .prepare(
         `SELECT id, name, description, format_string AS formatString,
                 et_al_threshold AS etAlThreshold, author_style AS authorStyle,
-                is_built_in AS isBuiltIn, source_type AS sourceType,
-                zotero_style_id AS zoteroStyleId, created_at AS createdAt
+                is_built_in AS isBuiltIn, created_at AS createdAt
          FROM citation_templates WHERE id = ?`
       )
       .get(templateId) as Omit<CitationTemplate, 'isBuiltIn'> & { isBuiltIn: number };
@@ -4251,17 +3851,7 @@ export function createApiRouter(): Router {
                       JOIN comments c ON c.id = cm.comment_id
                       WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
                     )
-                    OR EXISTS (
-                      SELECT 1 FROM groups grp
-                      WHERE grp.reading_now_paper_id = p.id
-                        AND (
-                          grp.is_all_members = 1
-                          OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = grp.id AND gm.user_id = ?)
-                        )
-                    )
-                  )
-                  AND (p.owner_id = ? OR NOT EXISTS (SELECT 1 FROM paper_dismissals pd WHERE pd.paper_id = p.id AND pd.user_id = ?))
-                  THEN p.id
+                  ) THEN p.id
                   ELSE NULL
                 END) AS cnt
          FROM tags t
@@ -4271,7 +3861,7 @@ export function createApiRouter(): Router {
          HAVING cnt > 0
          ORDER BY t.name COLLATE NOCASE ASC`
       )
-      .all(user.id, user.id, user.id, user.id, user.id, user.id) as Array<{
+      .all(user.id, user.id, user.id) as Array<{
       id: string;
       name: string;
       bg_color: string;
@@ -4306,7 +3896,7 @@ export function createApiRouter(): Router {
       return;
     }
 
-    // Require user to have access to at least one active non-dismissed paper using this tag
+    // Require user to have access to at least one active paper using this tag
     const hasAccess = db
       .prepare(
         `SELECT 1 AS hit
@@ -4324,10 +3914,9 @@ export function createApiRouter(): Router {
                WHERE c.paper_id = p.id AND cm.mentioned_user_id = ?
              )
            )
-           AND (p.owner_id = ? OR NOT EXISTS (SELECT 1 FROM paper_dismissals pd WHERE pd.paper_id = p.id AND pd.user_id = ?))
          LIMIT 1`
       )
-      .get(tagId, user.id, user.id, user.id, user.id, user.id);
+      .get(tagId, user.id, user.id, user.id);
 
     if (!hasAccess) {
       res.status(403).json({ error: 'Permission denied for this tag' });
@@ -4680,7 +4269,7 @@ export function createApiRouter(): Router {
               username: string;
               display_name: string;
               avatar_id: string;
-              role: UserRole;
+              role: 'admin' | 'member';
               added_at: string;
             }>
           ).map((r) => ({
@@ -4688,7 +4277,7 @@ export function createApiRouter(): Router {
             username: r.username,
             displayName: r.display_name,
             avatarId: normalizeAvatarId(r.avatar_id),
-            role: r.role === 'admin' ? 'admin' : 'member',
+            role: r.role,
             addedAt: r.added_at,
           }))
         : (
@@ -5141,13 +4730,6 @@ export function createApiRouter(): Router {
     const updated = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as RawGroupRow;
     const hydrated = hydrateGroupBoard(updated, user);
 
-    const clearDismissal = db.prepare(
-      'DELETE FROM paper_dismissals WHERE paper_id = ? AND user_id = ?'
-    );
-    for (const member of hydrated.members) {
-      clearDismissal.run(cleanPaperId, member.userId);
-    }
-
     for (const member of hydrated.members) {
       if (member.userId === user.id) continue;
       createOrBatchNotification({
@@ -5529,1360 +5111,6 @@ export function createApiRouter(): Router {
   router.post('/admin/badges/recalculate', requireAuth, requireAdmin, (_req, res) => {
     const usersUpdated = recalculateAllUsersBadges();
     res.json({ ok: true, usersUpdated });
-  });
-
-  // ---------------- JOURNAL RSS FEEDS ----------------
-  function listUserRssFeeds(userId: string): RssFeed[] {
-    const rows = db
-      .prepare(
-        `SELECT f.*,
-                (SELECT COUNT(*) FROM rss_entries e WHERE e.feed_id = f.id) AS entry_count,
-                (SELECT COUNT(*) FROM rss_entries e WHERE e.feed_id = f.id AND e.is_read = 0) AS unread_count
-         FROM rss_feeds f
-         WHERE f.user_id = ?
-         ORDER BY f.title COLLATE NOCASE ASC`
-      )
-      .all(userId) as Array<{
-      id: string;
-      user_id: string;
-      title: string;
-      feed_url: string;
-      site_url: string;
-      is_enabled: number;
-      last_fetched_at: string | null;
-      last_error: string;
-      entry_count: number;
-      unread_count: number;
-      created_at: string;
-      updated_at: string;
-    }>;
-
-    return rows.map((r) => ({
-      id: r.id,
-      userId: r.user_id,
-      title: r.title,
-      feedUrl: r.feed_url,
-      siteUrl: r.site_url || '',
-      isEnabled: Boolean(r.is_enabled),
-      lastFetchedAt: r.last_fetched_at,
-      lastError: r.last_error || '',
-      entryCount: r.entry_count || 0,
-      unreadCount: r.unread_count || 0,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
-  }
-
-  function upsertParsedRssEntries(
-    feedId: string,
-    userId: string,
-    entries: Array<{
-      guid: string;
-      title: string;
-      linkUrl: string;
-      author: string;
-      summary: string;
-      publishedAt: string;
-    }>
-  ): number {
-    const now = new Date().toISOString();
-    const insertStmt = db.prepare(
-      `INSERT OR IGNORE INTO rss_entries (
-         id, feed_id, user_id, guid, title, link_url, author, summary,
-         published_at, is_bookmarked, is_read, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`
-    );
-    let inserted = 0;
-    db.transaction(() => {
-      for (const e of entries) {
-        const res = insertStmt.run(
-          crypto.randomUUID(),
-          feedId,
-          userId,
-          e.guid.slice(0, 500),
-          e.title,
-          e.linkUrl,
-          e.author,
-          e.summary,
-          e.publishedAt,
-          now
-        );
-        if (res.changes > 0) inserted++;
-      }
-    })();
-    return inserted;
-  }
-
-  router.get('/rss/feeds', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json(listUserRssFeeds(req.user!.id));
-  });
-
-  router.post('/rss/feeds', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const { feedUrl, title } = req.body as { feedUrl?: string; title?: string };
-    if (!feedUrl?.trim()) {
-      res.status(400).json({ error: 'Feed URL is required' });
-      return;
-    }
-
-    try {
-      const normalizedUrl = (await assertSafePublicUrl(feedUrl)).toString();
-      const dup = db
-        .prepare('SELECT id FROM rss_feeds WHERE user_id = ? AND feed_url = ?')
-        .get(user.id, normalizedUrl);
-      if (dup) {
-        res.status(409).json({ error: 'You are already subscribed to this RSS feed URL' });
-        return;
-      }
-
-      const parsed = await fetchAndParseRssFeed(normalizedUrl);
-      const id = crypto.randomUUID();
-      const now = new Date().toISOString();
-      const finalTitle = (title || '').trim() || parsed.title || 'Journal Feed';
-
-      db.prepare(
-        `INSERT INTO rss_feeds (
-           id, user_id, title, feed_url, site_url, is_enabled, last_fetched_at, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 1, ?, '', ?, ?)`
-      ).run(id, user.id, finalTitle.slice(0, 140), normalizedUrl, parsed.siteUrl, now, now, now);
-
-      const addedCount = upsertParsedRssEntries(id, user.id, parsed.entries);
-      const feed = listUserRssFeeds(user.id).find((f) => f.id === id)!;
-      res.status(201).json({ feed, addedCount });
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Unable to subscribe to RSS feed',
-      });
-    }
-  });
-
-  router.patch('/rss/feeds/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const feedId = String(req.params.id);
-    const existing = db
-      .prepare('SELECT id, title, is_enabled FROM rss_feeds WHERE id = ? AND user_id = ?')
-      .get(feedId, user.id) as { id: string; title: string; is_enabled: number } | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'RSS feed not found' });
-      return;
-    }
-
-    const { title, isEnabled } = req.body as { title?: string; isEnabled?: boolean };
-    const nextTitle =
-      typeof title === 'string' && title.trim() ? title.trim().slice(0, 140) : existing.title;
-    const nextEnabled = typeof isEnabled === 'boolean' ? (isEnabled ? 1 : 0) : existing.is_enabled;
-    const now = new Date().toISOString();
-
-    db.prepare('UPDATE rss_feeds SET title = ?, is_enabled = ?, updated_at = ? WHERE id = ?').run(
-      nextTitle,
-      nextEnabled,
-      now,
-      feedId
-    );
-
-    const updated = listUserRssFeeds(user.id).find((f) => f.id === feedId);
-    res.json(updated);
-  });
-
-  router.delete('/rss/feeds/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const feedId = String(req.params.id);
-    const info = db
-      .prepare('DELETE FROM rss_feeds WHERE id = ? AND user_id = ?')
-      .run(feedId, user.id);
-    if (info.changes === 0) {
-      res.status(404).json({ error: 'RSS feed not found' });
-      return;
-    }
-    res.json({ ok: true });
-  });
-
-  router.post('/rss/refresh', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const feedId = typeof req.body?.feedId === 'string' ? req.body.feedId.trim() : '';
-
-    const feeds = feedId
-      ? (db
-          .prepare('SELECT id, feed_url FROM rss_feeds WHERE id = ? AND user_id = ?')
-          .all(feedId, user.id) as Array<{ id: string; feed_url: string }>)
-      : (db
-          .prepare('SELECT id, feed_url FROM rss_feeds WHERE user_id = ? AND is_enabled = 1')
-          .all(user.id) as Array<{ id: string; feed_url: string }>);
-
-    let refreshedCount = 0;
-    let newEntriesCount = 0;
-    const updateFeedOk = db.prepare(
-      "UPDATE rss_feeds SET last_fetched_at = ?, last_error = '', site_url = COALESCE(NULLIF(?, ''), site_url), updated_at = ? WHERE id = ?"
-    );
-    const updateFeedErr = db.prepare(
-      'UPDATE rss_feeds SET last_error = ?, updated_at = ? WHERE id = ?'
-    );
-
-    for (const f of feeds) {
-      const now = new Date().toISOString();
-      try {
-        const parsed = await fetchAndParseRssFeed(f.feed_url);
-        const inserted = upsertParsedRssEntries(f.id, user.id, parsed.entries);
-        updateFeedOk.run(now, parsed.siteUrl, now, f.id);
-        newEntriesCount += inserted;
-        refreshedCount++;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Feed refresh failed';
-        updateFeedErr.run(msg.slice(0, 240), now, f.id);
-      }
-    }
-
-    res.json({
-      refreshedCount,
-      newEntriesCount,
-      feeds: listUserRssFeeds(user.id),
-    });
-  });
-
-  router.get('/rss/entries', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const feedId = typeof req.query.feedId === 'string' ? req.query.feedId.trim() : '';
-    const filter = typeof req.query.filter === 'string' ? req.query.filter.trim() : 'all';
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-
-    const whereClauses: string[] = ['e.user_id = ?'];
-    const params: unknown[] = [user.id];
-
-    if (feedId) {
-      whereClauses.push('e.feed_id = ?');
-      params.push(feedId);
-    }
-    if (filter === 'bookmarked') {
-      whereClauses.push('e.is_bookmarked = 1');
-    } else if (filter === 'unread') {
-      whereClauses.push('e.is_read = 0');
-    }
-    if (q) {
-      const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
-      whereClauses.push(
-        "(e.title LIKE ? ESCAPE '\\' OR e.author LIKE ? ESCAPE '\\' OR e.summary LIKE ? ESCAPE '\\' OR f.title LIKE ? ESCAPE '\\')"
-      );
-      params.push(like, like, like, like);
-    }
-
-    const rows = db
-      .prepare(
-        `SELECT e.*, f.title AS feed_title
-         FROM rss_entries e
-         JOIN rss_feeds f ON f.id = e.feed_id
-         WHERE ${whereClauses.join(' AND ')}
-         ORDER BY e.published_at DESC, e.created_at DESC
-         LIMIT 200`
-      )
-      .all(...params) as Array<{
-      id: string;
-      feed_id: string;
-      feed_title: string;
-      guid: string;
-      title: string;
-      link_url: string;
-      author: string;
-      summary: string;
-      published_at: string;
-      is_bookmarked: number;
-      is_read: number;
-      created_at: string;
-    }>;
-
-    res.json(
-      rows.map(
-        (r): RssEntry => ({
-          id: r.id,
-          feedId: r.feed_id,
-          feedTitle: r.feed_title,
-          guid: r.guid,
-          title: r.title,
-          linkUrl: r.link_url,
-          author: r.author,
-          summary: r.summary,
-          publishedAt: r.published_at,
-          isBookmarked: Boolean(r.is_bookmarked),
-          isRead: Boolean(r.is_read),
-          createdAt: r.created_at,
-        })
-      )
-    );
-  });
-
-  router.patch('/rss/entries/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    const entryId = String(req.params.id);
-    const existing = db
-      .prepare('SELECT id, is_bookmarked, is_read FROM rss_entries WHERE id = ? AND user_id = ?')
-      .get(entryId, user.id) as { id: string; is_bookmarked: number; is_read: number } | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'Feed entry not found' });
-      return;
-    }
-
-    const { isBookmarked, isRead } = req.body as { isBookmarked?: boolean; isRead?: boolean };
-    const nextBookmarked =
-      typeof isBookmarked === 'boolean' ? (isBookmarked ? 1 : 0) : existing.is_bookmarked;
-    const nextRead = typeof isRead === 'boolean' ? (isRead ? 1 : 0) : existing.is_read;
-
-    db.prepare('UPDATE rss_entries SET is_bookmarked = ?, is_read = ? WHERE id = ?').run(
-      nextBookmarked,
-      nextRead,
-      entryId
-    );
-
-    const updated = db
-      .prepare(
-        `SELECT e.*, f.title AS feed_title
-         FROM rss_entries e
-         JOIN rss_feeds f ON f.id = e.feed_id
-         WHERE e.id = ?`
-      )
-      .get(entryId) as {
-      id: string;
-      feed_id: string;
-      feed_title: string;
-      guid: string;
-      title: string;
-      link_url: string;
-      author: string;
-      summary: string;
-      published_at: string;
-      is_bookmarked: number;
-      is_read: number;
-      created_at: string;
-    };
-
-    res.json({
-      id: updated.id,
-      feedId: updated.feed_id,
-      feedTitle: updated.feed_title,
-      guid: updated.guid,
-      title: updated.title,
-      linkUrl: updated.link_url,
-      author: updated.author,
-      summary: updated.summary,
-      publishedAt: updated.published_at,
-      isBookmarked: Boolean(updated.is_bookmarked),
-      isRead: Boolean(updated.is_read),
-      createdAt: updated.created_at,
-    } satisfies RssEntry);
-  });
-
-  // ---------------- SUPERVISOR TEAM & STUDENT SUPERVISION ----------------
-  const ALLOWED_DEGREES: AcademicDegree[] = ['Honours', 'Masters', 'Doctorate', 'Postdoc'];
-  const ALLOWED_MILESTONE_CATEGORIES: SupervisorMilestoneCategory[] = [
-    'chapter',
-    'meeting',
-    'reading',
-    'submission',
-    'report',
-    'other',
-  ];
-
-  function isSupervisorOfStudent(supervisorId: string, studentId: string): boolean {
-    const link = db
-      .prepare(
-        'SELECT 1 AS hit FROM supervision_links WHERE student_user_id = ? AND supervisor_user_id = ? LIMIT 1'
-      )
-      .get(studentId, supervisorId);
-    return Boolean(link);
-  }
-
-  function hydrateStudentSupervisionData(studentId: string): {
-    profile: {
-      degree: AcademicDegree;
-      expectedStartDate: string;
-      expectedCompletionDate: string;
-      notes: string;
-    };
-    primarySupervisor: SupervisorBrief | null;
-    coSupervisors: SupervisorBrief[];
-    readingActivity: {
-      papersReadAllTime: number;
-      papersReadThisYear: number;
-      lastReadAt: string | null;
-      assignedTotal: number;
-      assignedReadCount: number;
-    };
-    assignedPapers: StudentAssignedPaper[];
-    milestones: SupervisorMilestone[];
-  } {
-    const profileRow = db
-      .prepare(
-        `SELECT degree, expected_start_date, expected_completion_date, notes
-         FROM student_profiles
-         WHERE student_user_id = ?`
-      )
-      .get(studentId) as
-      | {
-          degree: AcademicDegree;
-          expected_start_date: string;
-          expected_completion_date: string;
-          notes: string;
-        }
-      | undefined;
-
-    const supRows = db
-      .prepare(
-        `SELECT sl.relationship_type, u.id AS user_id, u.username, u.display_name,
-                u.email, u.avatar_id, u.role
-         FROM supervision_links sl
-         JOIN users u ON u.id = sl.supervisor_user_id
-         WHERE sl.student_user_id = ? AND u.is_active = 1
-         ORDER BY CASE WHEN sl.relationship_type = 'primary' THEN 0 ELSE 1 END, u.display_name COLLATE NOCASE ASC`
-      )
-      .all(studentId) as Array<{
-      relationship_type: SupervisionRelationship;
-      user_id: string;
-      username: string;
-      display_name: string;
-      email: string;
-      avatar_id: string;
-      role: UserRole;
-    }>;
-
-    let primarySupervisor: SupervisorBrief | null = null;
-    const coSupervisors: SupervisorBrief[] = [];
-    for (const sr of supRows) {
-      const brief: SupervisorBrief = {
-        userId: sr.user_id,
-        username: sr.username,
-        displayName: sr.display_name,
-        email: sr.email || '',
-        avatarId: normalizeAvatarId(sr.avatar_id),
-        role: sr.role,
-        relationshipType: sr.relationship_type,
-      };
-      if (sr.relationship_type === 'primary' && !primarySupervisor) {
-        primarySupervisor = brief;
-      } else {
-        coSupervisors.push(brief);
-      }
-    }
-
-    const currentYear = new Date().getFullYear();
-    const readStatsRow = db
-      .prepare(
-        `SELECT COUNT(*) AS all_time,
-                SUM(CASE WHEN pr.read_year = ? THEN 1 ELSE 0 END) AS this_year,
-                MAX(pr.read_at) AS last_read_at
-         FROM paper_reads pr
-         JOIN papers p ON p.id = pr.paper_id
-         WHERE pr.user_id = ? AND p.deleted_at IS NULL`
-      )
-      .get(currentYear, studentId) as {
-      all_time: number;
-      this_year: number | null;
-      last_read_at: string | null;
-    };
-
-    const assignedRows = db
-      .prepare(
-        `SELECT spa.id, spa.paper_id, spa.note, spa.supervisor_user_id, spa.assigned_at,
-                p.title, p.authors_json, p.year, p.venue,
-                sup.username AS assigned_by_username, sup.display_name AS assigned_by_display_name,
-                pr.read_at
-         FROM supervisor_paper_assignments spa
-         JOIN papers p ON p.id = spa.paper_id
-         JOIN users sup ON sup.id = spa.supervisor_user_id
-         LEFT JOIN paper_reads pr ON pr.paper_id = spa.paper_id AND pr.user_id = spa.student_user_id
-         WHERE spa.student_user_id = ? AND p.deleted_at IS NULL
-         ORDER BY spa.assigned_at DESC`
-      )
-      .all(studentId) as Array<{
-      id: string;
-      paper_id: string;
-      note: string;
-      supervisor_user_id: string;
-      assigned_at: string;
-      title: string;
-      authors_json: string;
-      year: number | null;
-      venue: string;
-      assigned_by_username: string;
-      assigned_by_display_name: string;
-      read_at: string | null;
-    }>;
-
-    const assignedPapers: StudentAssignedPaper[] = assignedRows.map((ar) => {
-      let authors: Author[] = [];
-      try {
-        authors = JSON.parse(ar.authors_json || '[]') as Author[];
-      } catch {
-        authors = [];
-      }
-      return {
-        id: ar.id,
-        paperId: ar.paper_id,
-        title: ar.title,
-        authors,
-        year: ar.year,
-        venue: ar.venue || '',
-        note: ar.note || '',
-        assignedByUserId: ar.supervisor_user_id,
-        assignedByUsername: ar.assigned_by_username,
-        assignedByDisplayName: ar.assigned_by_display_name,
-        assignedAt: ar.assigned_at,
-        isRead: Boolean(ar.read_at),
-        readAt: ar.read_at,
-      };
-    });
-
-    const milestoneRows = db
-      .prepare(
-        `SELECT m.*,
-                sup.username AS supervisor_username, sup.display_name AS supervisor_display_name,
-                stu.username AS student_username, stu.display_name AS student_display_name,
-                p.title AS linked_paper_title
-         FROM supervisor_milestones m
-         JOIN users sup ON sup.id = m.supervisor_user_id
-         JOIN users stu ON stu.id = m.student_user_id
-         LEFT JOIN papers p ON p.id = m.linked_paper_id AND p.deleted_at IS NULL
-         WHERE m.student_user_id = ?
-         ORDER BY CASE WHEN m.status = 'pending' THEN 0 ELSE 1 END, m.due_date ASC, m.due_time ASC`
-      )
-      .all(studentId) as Array<{
-      id: string;
-      supervisor_user_id: string;
-      supervisor_username: string;
-      supervisor_display_name: string;
-      student_user_id: string;
-      student_username: string;
-      student_display_name: string;
-      title: string;
-      category: SupervisorMilestoneCategory;
-      due_date: string;
-      due_time: string;
-      notes: string;
-      linked_paper_id: string | null;
-      linked_paper_title: string | null;
-      status: SupervisorMilestoneStatus;
-      completed_at: string | null;
-      created_at: string;
-      updated_at: string;
-    }>;
-
-    const milestones: SupervisorMilestone[] = milestoneRows.map((mr) => ({
-      id: mr.id,
-      supervisorUserId: mr.supervisor_user_id,
-      supervisorUsername: mr.supervisor_username,
-      supervisorDisplayName: mr.supervisor_display_name,
-      studentUserId: mr.student_user_id,
-      studentUsername: mr.student_username,
-      studentDisplayName: mr.student_display_name,
-      title: mr.title,
-      category: mr.category,
-      dueDate: mr.due_date,
-      dueTime: mr.due_time || '',
-      notes: mr.notes || '',
-      linkedPaperId: mr.linked_paper_id,
-      linkedPaperTitle: mr.linked_paper_title,
-      status: mr.status,
-      completedAt: mr.completed_at,
-      createdAt: mr.created_at,
-      updatedAt: mr.updated_at,
-    }));
-
-    return {
-      profile: {
-        degree: profileRow?.degree || 'Doctorate',
-        expectedStartDate: profileRow?.expected_start_date || '',
-        expectedCompletionDate: profileRow?.expected_completion_date || '',
-        notes: profileRow?.notes || '',
-      },
-      primarySupervisor,
-      coSupervisors,
-      readingActivity: {
-        papersReadAllTime: readStatsRow?.all_time || 0,
-        papersReadThisYear: readStatsRow?.this_year || 0,
-        lastReadAt: readStatsRow?.last_read_at || null,
-        assignedTotal: assignedPapers.length,
-        assignedReadCount: assignedPapers.filter((p) => p.isRead).length,
-      },
-      assignedPapers,
-      milestones,
-    };
-  }
-
-  router.get(
-    '/supervisor/overview',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const user = req.user!;
-      const studentRows = db
-        .prepare(
-          `SELECT id, username, display_name, email, avatar_id, is_active
-           FROM users
-           WHERE role = 'member'
-           ORDER BY is_active DESC, display_name COLLATE NOCASE ASC`
-        )
-        .all() as Array<{
-        id: string;
-        username: string;
-        display_name: string;
-        email: string;
-        avatar_id: string;
-        is_active: number;
-      }>;
-
-      const supervisorRows = db
-        .prepare(
-          `SELECT id, username, display_name, avatar_id, role
-           FROM users
-           WHERE role IN ('admin', 'supervisor') AND is_active = 1
-           ORDER BY display_name COLLATE NOCASE ASC`
-        )
-        .all() as Array<{
-        id: string;
-        username: string;
-        display_name: string;
-        avatar_id: string;
-        role: UserRole;
-      }>;
-
-      const assignableRows = db
-        .prepare(
-          `SELECT p.id, p.title, p.authors_json, p.year, p.venue
-           FROM papers p
-           WHERE p.deleted_at IS NULL
-             AND (
-               p.owner_id = ?
-               OR p.visibility = 'shared_all'
-               OR EXISTS (SELECT 1 FROM paper_shares ps WHERE ps.paper_id = p.id AND ps.user_id = ?)
-             )
-             AND (p.owner_id = ? OR NOT EXISTS (SELECT 1 FROM paper_dismissals pd WHERE pd.paper_id = p.id AND pd.user_id = ?))
-           ORDER BY p.added_at DESC
-           LIMIT 300`
-        )
-        .all(user.id, user.id, user.id, user.id) as Array<{
-        id: string;
-        title: string;
-        authors_json: string;
-        year: number | null;
-        venue: string;
-      }>;
-
-      const todayStr = new Date().toISOString().slice(0, 10);
-      let supervisedCount = 0;
-      let totalAssignedPapers = 0;
-      let completedAssignedPapers = 0;
-      let upcomingMilestonesCount = 0;
-      let overdueMilestonesCount = 0;
-
-      const students: SupervisorStudentRecord[] = studentRows.map((s) => {
-        const hydrated = hydrateStudentSupervisionData(s.id);
-        const myRel: SupervisionRelationship | null =
-          hydrated.primarySupervisor?.userId === user.id
-            ? 'primary'
-            : hydrated.coSupervisors.some((c) => c.userId === user.id)
-              ? 'co_supervisor'
-              : null;
-
-        if (myRel !== null || user.role === 'admin') {
-          if (myRel !== null) supervisedCount++;
-          totalAssignedPapers += hydrated.readingActivity.assignedTotal;
-          completedAssignedPapers += hydrated.readingActivity.assignedReadCount;
-          for (const m of hydrated.milestones) {
-            if (m.status === 'pending') {
-              if (m.dueDate < todayStr) overdueMilestonesCount++;
-              else upcomingMilestonesCount++;
-            }
-          }
-        }
-
-        return {
-          studentId: s.id,
-          username: s.username,
-          displayName: s.display_name,
-          email: s.email || '',
-          avatarId: normalizeAvatarId(s.avatar_id),
-          isActive: Boolean(s.is_active),
-          degree: hydrated.profile.degree,
-          expectedStartDate: hydrated.profile.expectedStartDate,
-          expectedCompletionDate: hydrated.profile.expectedCompletionDate,
-          notes: hydrated.profile.notes,
-          primarySupervisor: hydrated.primarySupervisor,
-          coSupervisors: hydrated.coSupervisors,
-          myRelationship: myRel,
-          readingActivity: hydrated.readingActivity,
-          assignedPapers: hydrated.assignedPapers,
-          milestones: hydrated.milestones,
-        };
-      });
-
-      const allSupervisors: SupervisorOption[] = supervisorRows.map((sv) => ({
-        id: sv.id,
-        username: sv.username,
-        displayName: sv.display_name,
-        avatarId: normalizeAvatarId(sv.avatar_id),
-        role: sv.role,
-      }));
-
-      const assignablePapers: SupervisorAssignablePaper[] = assignableRows.map((ap) => {
-        let authors: Author[] = [];
-        try {
-          authors = JSON.parse(ap.authors_json || '[]') as Author[];
-        } catch {
-          authors = [];
-        }
-        return {
-          id: ap.id,
-          title: ap.title,
-          authors,
-          year: ap.year,
-          venue: ap.venue || '',
-        };
-      });
-
-      res.json({
-        students,
-        allSupervisors,
-        assignablePapers,
-        summary: {
-          supervisedCount,
-          totalStudents: students.filter((s) => s.isActive).length,
-          totalAssignedPapers,
-          completedAssignedPapers,
-          upcomingMilestonesCount,
-          overdueMilestonesCount,
-        },
-      } satisfies SupervisorOverviewResponse);
-    }
-  );
-
-  router.post(
-    '/supervisor/students',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const actor = req.user!;
-      const {
-        username,
-        displayName,
-        email,
-        password,
-        degree,
-        expectedStartDate,
-        expectedCompletionDate,
-        notes,
-        primarySupervisorId,
-        coSupervisorIds,
-      } = req.body as {
-        username?: string;
-        displayName?: string;
-        email?: string;
-        password?: string;
-        degree?: AcademicDegree;
-        expectedStartDate?: string;
-        expectedCompletionDate?: string;
-        notes?: string;
-        primarySupervisorId?: string | null;
-        coSupervisorIds?: string[];
-      };
-
-      const cleanUsername = (username || '').trim().toLowerCase();
-      const cleanDisplay = (displayName || '').trim();
-      const cleanEmail = (email || '').trim().toLowerCase();
-
-      if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
-        res.status(400).json({
-          error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, hyphen)',
-        });
-        return;
-      }
-      if (!cleanDisplay || cleanDisplay.length > 64) {
-        res.status(400).json({ error: 'Display name is required (max 64 characters)' });
-        return;
-      }
-      if (cleanEmail && !isValidEmail(cleanEmail)) {
-        res.status(400).json({ error: 'Please provide a valid email address' });
-        return;
-      }
-      if (!password || password.length < 6) {
-        res.status(400).json({ error: 'Initial password must be at least 6 characters' });
-        return;
-      }
-
-      if (db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').get(cleanUsername)) {
-        res.status(409).json({ error: 'Username already exists' });
-        return;
-      }
-      if (
-        cleanEmail &&
-        db
-          .prepare("SELECT id FROM users WHERE email != '' AND email = ? COLLATE NOCASE")
-          .get(cleanEmail)
-      ) {
-        res.status(409).json({ error: 'Email address is already in use' });
-        return;
-      }
-
-      const nextDegree: AcademicDegree = ALLOWED_DEGREES.includes(degree as AcademicDegree)
-        ? (degree as AcademicDegree)
-        : 'Doctorate';
-      const startStr = typeof expectedStartDate === 'string' ? expectedStartDate.trim().slice(0, 10) : '';
-      const endStr =
-        typeof expectedCompletionDate === 'string'
-          ? expectedCompletionDate.trim().slice(0, 10)
-          : '';
-      const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 2000) : '';
-
-      const requestedPrimaryId =
-        typeof primarySupervisorId === 'string' && primarySupervisorId.trim()
-          ? primarySupervisorId.trim()
-          : actor.id;
-      const validSupervisorStmt = db.prepare(
-        "SELECT id FROM users WHERE id = ? AND role IN ('admin', 'supervisor') AND is_active = 1"
-      );
-
-      const finalPrimaryId = validSupervisorStmt.get(requestedPrimaryId)
-        ? requestedPrimaryId
-        : actor.id;
-
-      const cleanCoIds = Array.from(
-        new Set(
-          (Array.isArray(coSupervisorIds) ? coSupervisorIds : [])
-            .filter((cid): cid is string => typeof cid === 'string' && cid !== finalPrimaryId)
-            .filter((cid) => Boolean(validSupervisorStmt.get(cid)))
-        )
-      );
-
-      const studentId = crypto.randomUUID();
-      const now = new Date().toISOString();
-      const recoveryKey = generateRecoveryKey();
-
-      db.transaction(() => {
-        db.prepare(
-          `INSERT INTO users (id, username, display_name, email, password_hash, recovery_code_hash, role, is_active, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'member', 1, ?)`
-        ).run(
-          studentId,
-          cleanUsername,
-          cleanDisplay,
-          cleanEmail,
-          hashPassword(password),
-          hashPassword(recoveryKey),
-          now
-        );
-
-        db.prepare(
-          `INSERT INTO student_profiles (student_user_id, degree, expected_start_date, expected_completion_date, notes, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
-        ).run(studentId, nextDegree, startStr, endStr, cleanNotes, now);
-
-        const insLink = db.prepare(
-          `INSERT INTO supervision_links (student_user_id, supervisor_user_id, relationship_type, created_at)
-           VALUES (?, ?, ?, ?)`
-        );
-        insLink.run(studentId, finalPrimaryId, 'primary', now);
-        for (const coId of cleanCoIds) {
-          insLink.run(studentId, coId, 'co_supervisor', now);
-        }
-      })();
-
-      res.status(201).json({
-        studentId,
-        username: cleanUsername,
-        displayName: cleanDisplay,
-        recoveryKey,
-      });
-    }
-  );
-
-  router.patch(
-    '/supervisor/students/:studentId',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const actor = req.user!;
-      const studentId = String(req.params.studentId);
-
-      const studentRow = db
-        .prepare("SELECT id FROM users WHERE id = ? AND role = 'member'")
-        .get(studentId) as { id: string } | undefined;
-      if (!studentRow) {
-        res.status(404).json({ error: 'Student account not found' });
-        return;
-      }
-
-      const existingPrimary = db
-        .prepare(
-          "SELECT supervisor_user_id FROM supervision_links WHERE student_user_id = ? AND relationship_type = 'primary'"
-        )
-        .get(studentId) as { supervisor_user_id: string } | undefined;
-
-      const isAssigned = isSupervisorOfStudent(actor.id, studentId);
-      if (actor.role !== 'admin' && !isAssigned && existingPrimary) {
-        res.status(403).json({
-          error: 'Only this student’s primary/co-supervisor or an administrator can edit their team',
-        });
-        return;
-      }
-
-      const {
-        degree,
-        expectedStartDate,
-        expectedCompletionDate,
-        notes,
-        primarySupervisorId,
-        coSupervisorIds,
-      } = req.body as {
-        degree?: AcademicDegree;
-        expectedStartDate?: string;
-        expectedCompletionDate?: string;
-        notes?: string;
-        primarySupervisorId?: string | null;
-        coSupervisorIds?: string[];
-      };
-
-      const prevProfile = db
-        .prepare(
-          'SELECT degree, expected_start_date, expected_completion_date, notes FROM student_profiles WHERE student_user_id = ?'
-        )
-        .get(studentId) as
-        | {
-            degree: AcademicDegree;
-            expected_start_date: string;
-            expected_completion_date: string;
-            notes: string;
-          }
-        | undefined;
-
-      const nextDegree: AcademicDegree = ALLOWED_DEGREES.includes(degree as AcademicDegree)
-        ? (degree as AcademicDegree)
-        : prevProfile?.degree || 'Doctorate';
-      const nextStart =
-        expectedStartDate !== undefined
-          ? expectedStartDate.trim().slice(0, 10)
-          : prevProfile?.expected_start_date || '';
-      const nextCompletion =
-        expectedCompletionDate !== undefined
-          ? expectedCompletionDate.trim().slice(0, 10)
-          : prevProfile?.expected_completion_date || '';
-      const nextNotes =
-        notes !== undefined ? notes.trim().slice(0, 2000) : prevProfile?.notes || '';
-
-      const validSupervisorStmt = db.prepare(
-        "SELECT id FROM users WHERE id = ? AND role IN ('admin', 'supervisor') AND is_active = 1"
-      );
-      const now = new Date().toISOString();
-
-      db.transaction(() => {
-        db.prepare(
-          `INSERT INTO student_profiles (student_user_id, degree, expected_start_date, expected_completion_date, notes, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(student_user_id) DO UPDATE SET
-             degree = excluded.degree,
-             expected_start_date = excluded.expected_start_date,
-             expected_completion_date = excluded.expected_completion_date,
-             notes = excluded.notes,
-             updated_at = excluded.updated_at`
-        ).run(studentId, nextDegree, nextStart, nextCompletion, nextNotes, now);
-
-        if (primarySupervisorId !== undefined || Array.isArray(coSupervisorIds)) {
-          const resolvedPrimary =
-            primarySupervisorId === null
-              ? null
-              : typeof primarySupervisorId === 'string' && primarySupervisorId.trim()
-                ? validSupervisorStmt.get(primarySupervisorId.trim())
-                  ? primarySupervisorId.trim()
-                  : null
-                : existingPrimary?.supervisor_user_id || null;
-
-          const currentCoRows = db
-            .prepare(
-              "SELECT supervisor_user_id FROM supervision_links WHERE student_user_id = ? AND relationship_type = 'co_supervisor'"
-            )
-            .all(studentId) as Array<{ supervisor_user_id: string }>;
-
-          const resolvedCoIds = Array.from(
-            new Set(
-              (Array.isArray(coSupervisorIds)
-                ? coSupervisorIds
-                : currentCoRows.map((r) => r.supervisor_user_id)
-              )
-                .filter((cid): cid is string => typeof cid === 'string' && cid !== resolvedPrimary)
-                .filter((cid) => Boolean(validSupervisorStmt.get(cid)))
-            )
-          );
-
-          db.prepare('DELETE FROM supervision_links WHERE student_user_id = ?').run(studentId);
-          const insLink = db.prepare(
-            `INSERT INTO supervision_links (student_user_id, supervisor_user_id, relationship_type, created_at)
-             VALUES (?, ?, ?, ?)`
-          );
-          if (resolvedPrimary) {
-            insLink.run(studentId, resolvedPrimary, 'primary', now);
-          }
-          for (const coId of resolvedCoIds) {
-            insLink.run(studentId, coId, 'co_supervisor', now);
-          }
-        }
-      })();
-
-      res.json({ ok: true, data: hydrateStudentSupervisionData(studentId) });
-    }
-  );
-
-  router.post(
-    '/supervisor/students/:studentId/assignments',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const actor = req.user!;
-      const studentId = String(req.params.studentId);
-
-      const studentRow = db
-        .prepare("SELECT id FROM users WHERE id = ? AND role = 'member' AND is_active = 1")
-        .get(studentId) as { id: string } | undefined;
-      if (!studentRow) {
-        res.status(404).json({ error: 'Student account not found' });
-        return;
-      }
-
-      if (actor.role !== 'admin' && !isSupervisorOfStudent(actor.id, studentId)) {
-        res.status(403).json({ error: 'Add this student to your team before assigning papers' });
-        return;
-      }
-
-      const { paperId, note } = req.body as { paperId?: string; note?: string };
-      if (!paperId?.trim()) {
-        res.status(400).json({ error: 'Select a paper to assign' });
-        return;
-      }
-
-      const access = getPaperAccess(actor, paperId.trim());
-      if (!access.canRead) {
-        res.status(403).json({ error: 'You do not have access to that paper' });
-        return;
-      }
-
-      const paperRow = db
-        .prepare('SELECT id, owner_id, title, visibility FROM papers WHERE id = ? AND deleted_at IS NULL')
-        .get(paperId.trim()) as
-        | { id: string; owner_id: string; title: string; visibility: PaperVisibility }
-        | undefined;
-      if (!paperRow) {
-        res.status(404).json({ error: 'Paper not found' });
-        return;
-      }
-
-      const cleanNote = typeof note === 'string' ? note.trim().slice(0, 300) : '';
-      const now = new Date().toISOString();
-      const assignId = crypto.randomUUID();
-
-      db.transaction(() => {
-        db.prepare(
-          `INSERT INTO supervisor_paper_assignments (id, supervisor_user_id, student_user_id, paper_id, note, assigned_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(student_user_id, paper_id) DO UPDATE SET
-             supervisor_user_id = excluded.supervisor_user_id,
-             note = excluded.note,
-             assigned_at = excluded.assigned_at`
-        ).run(assignId, actor.id, studentId, paperRow.id, cleanNote, now);
-
-        // Automatically share paper with the student and clear any prior dismissal
-        db.prepare('DELETE FROM paper_dismissals WHERE paper_id = ? AND user_id = ?').run(
-          paperRow.id,
-          studentId
-        );
-        if (paperRow.owner_id !== studentId) {
-          if (paperRow.visibility === 'private') {
-            db.prepare("UPDATE papers SET visibility = 'restricted', updated_at = ? WHERE id = ?").run(
-              now,
-              paperRow.id
-            );
-          }
-          db.prepare(
-            `INSERT INTO paper_shares (paper_id, user_id, permission, shared_by_user_id, created_at)
-             VALUES (?, ?, 'read', ?, ?)
-             ON CONFLICT(paper_id, user_id) DO NOTHING`
-          ).run(paperRow.id, studentId, actor.id, now);
-        }
-      })();
-
-      createOrBatchNotification({
-        recipientUserId: studentId,
-        actorUserId: actor.id,
-        actorUsername: actor.username,
-        type: 'paper_shared',
-        paperId: paperRow.id,
-        paperTitle: paperRow.title,
-      });
-
-      res.status(201).json({ ok: true, data: hydrateStudentSupervisionData(studentId) });
-    }
-  );
-
-  router.delete(
-    '/supervisor/students/:studentId/assignments/:paperId',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const actor = req.user!;
-      const studentId = String(req.params.studentId);
-      const paperId = String(req.params.paperId);
-
-      if (actor.role !== 'admin' && !isSupervisorOfStudent(actor.id, studentId)) {
-        res.status(403).json({ error: 'Permission denied' });
-        return;
-      }
-
-      db.prepare(
-        'DELETE FROM supervisor_paper_assignments WHERE student_user_id = ? AND paper_id = ?'
-      ).run(studentId, paperId);
-
-      res.json({ ok: true, data: hydrateStudentSupervisionData(studentId) });
-    }
-  );
-
-  router.post(
-    '/supervisor/milestones',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const actor = req.user!;
-      const { studentUserId, title, category, dueDate, dueTime, notes, linkedPaperId } = req.body as {
-        studentUserId?: string;
-        title?: string;
-        category?: SupervisorMilestoneCategory;
-        dueDate?: string;
-        dueTime?: string;
-        notes?: string;
-        linkedPaperId?: string | null;
-      };
-
-      const cleanStudentId = (studentUserId || '').trim();
-      const cleanTitle = (title || '').trim().slice(0, 140);
-      const cleanDueDate = (dueDate || '').trim();
-      const cleanDueTime = typeof dueTime === 'string' ? dueTime.trim().slice(0, 10) : '';
-      const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 1000) : '';
-
-      if (!cleanStudentId || !cleanTitle) {
-        res.status(400).json({ error: 'Student and deadline title are required' });
-        return;
-      }
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDueDate)) {
-        res.status(400).json({ error: 'Valid due date (YYYY-MM-DD) is required' });
-        return;
-      }
-
-      const studentRow = db
-        .prepare("SELECT id FROM users WHERE id = ? AND role = 'member' AND is_active = 1")
-        .get(cleanStudentId);
-      if (!studentRow) {
-        res.status(404).json({ error: 'Student account not found' });
-        return;
-      }
-
-      if (actor.role !== 'admin' && !isSupervisorOfStudent(actor.id, cleanStudentId)) {
-        res.status(403).json({ error: 'Add this student to your team before setting deadlines' });
-        return;
-      }
-
-      const nextCategory: SupervisorMilestoneCategory = ALLOWED_MILESTONE_CATEGORIES.includes(
-        category as SupervisorMilestoneCategory
-      )
-        ? (category as SupervisorMilestoneCategory)
-        : 'other';
-
-      let validPaperId: string | null = null;
-      if (typeof linkedPaperId === 'string' && linkedPaperId.trim()) {
-        const access = getPaperAccess(actor, linkedPaperId.trim());
-        if (access.canRead) {
-          validPaperId = linkedPaperId.trim();
-        }
-      }
-
-      const id = crypto.randomUUID();
-      const now = new Date().toISOString();
-
-      db.prepare(
-        `INSERT INTO supervisor_milestones (
-           id, supervisor_user_id, student_user_id, title, category, due_date, due_time,
-           notes, linked_paper_id, status, completed_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`
-      ).run(
-        id,
-        actor.id,
-        cleanStudentId,
-        cleanTitle,
-        nextCategory,
-        cleanDueDate,
-        cleanDueTime,
-        cleanNotes,
-        validPaperId,
-        now,
-        now
-      );
-
-      createOrBatchNotification({
-        recipientUserId: cleanStudentId,
-        actorUserId: actor.id,
-        actorUsername: actor.username,
-        type: 'supervisor_milestone',
-        paperId: validPaperId,
-        paperTitle: cleanTitle,
-        milestoneSummary: `@${actor.username} set a ${nextCategory} deadline (${cleanDueDate}): "${cleanTitle}"`,
-      });
-
-      res.status(201).json({ ok: true, data: hydrateStudentSupervisionData(cleanStudentId) });
-    }
-  );
-
-  router.patch('/supervisor/milestones/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const actor = req.user!;
-    const milestoneId = String(req.params.id);
-
-    const existing = db
-      .prepare('SELECT * FROM supervisor_milestones WHERE id = ?')
-      .get(milestoneId) as
-      | {
-          id: string;
-          supervisor_user_id: string;
-          student_user_id: string;
-          title: string;
-          category: SupervisorMilestoneCategory;
-          due_date: string;
-          due_time: string;
-          notes: string;
-          linked_paper_id: string | null;
-          status: SupervisorMilestoneStatus;
-          completed_at: string | null;
-        }
-      | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'Deadline or milestone not found' });
-      return;
-    }
-
-    const isStudentSelf = existing.student_user_id === actor.id;
-    const isSupervisorAllowed =
-      actor.role === 'admin' ||
-      (actor.role === 'supervisor' &&
-        (existing.supervisor_user_id === actor.id ||
-          isSupervisorOfStudent(actor.id, existing.student_user_id)));
-
-    if (!isStudentSelf && !isSupervisorAllowed) {
-      res.status(403).json({ error: 'Permission denied' });
-      return;
-    }
-
-    const body = req.body as {
-      title?: string;
-      category?: SupervisorMilestoneCategory;
-      dueDate?: string;
-      dueTime?: string;
-      notes?: string;
-      linkedPaperId?: string | null;
-      status?: SupervisorMilestoneStatus;
-    };
-
-    const nextStatus: SupervisorMilestoneStatus =
-      body.status === 'completed' || body.status === 'pending' ? body.status : existing.status;
-    const now = new Date().toISOString();
-    const nextCompletedAt =
-      nextStatus === 'completed'
-        ? existing.completed_at || now
-        : null;
-
-    if (isStudentSelf && !isSupervisorAllowed) {
-      // Students can toggle completion status on milestones assigned to them
-      db.prepare(
-        'UPDATE supervisor_milestones SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?'
-      ).run(nextStatus, nextCompletedAt, now, milestoneId);
-      res.json({ ok: true, data: hydrateStudentSupervisionData(existing.student_user_id) });
-      return;
-    }
-
-    const nextTitle =
-      typeof body.title === 'string' && body.title.trim()
-        ? body.title.trim().slice(0, 140)
-        : existing.title;
-    const nextCategory = ALLOWED_MILESTONE_CATEGORIES.includes(
-      body.category as SupervisorMilestoneCategory
-    )
-      ? (body.category as SupervisorMilestoneCategory)
-      : existing.category;
-    const nextDueDate =
-      typeof body.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate.trim())
-        ? body.dueDate.trim()
-        : existing.due_date;
-    const nextDueTime =
-      typeof body.dueTime === 'string' ? body.dueTime.trim().slice(0, 10) : existing.due_time;
-    const nextNotes =
-      typeof body.notes === 'string' ? body.notes.trim().slice(0, 1000) : existing.notes;
-
-    let nextLinkedPaperId = existing.linked_paper_id;
-    if (body.linkedPaperId !== undefined) {
-      if (body.linkedPaperId === null || body.linkedPaperId === '') {
-        nextLinkedPaperId = null;
-      } else if (getPaperAccess(actor, body.linkedPaperId).canRead) {
-        nextLinkedPaperId = body.linkedPaperId;
-      }
-    }
-
-    db.prepare(
-      `UPDATE supervisor_milestones
-       SET title = ?, category = ?, due_date = ?, due_time = ?, notes = ?,
-           linked_paper_id = ?, status = ?, completed_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextTitle,
-      nextCategory,
-      nextDueDate,
-      nextDueTime,
-      nextNotes,
-      nextLinkedPaperId,
-      nextStatus,
-      nextCompletedAt,
-      now,
-      milestoneId
-    );
-
-    res.json({ ok: true, data: hydrateStudentSupervisionData(existing.student_user_id) });
-  });
-
-  router.delete(
-    '/supervisor/milestones/:id',
-    requireAuth,
-    requireSupervisorOrAdmin,
-    (req: AuthenticatedRequest, res) => {
-      const actor = req.user!;
-      const milestoneId = String(req.params.id);
-      const existing = db
-        .prepare('SELECT id, supervisor_user_id, student_user_id FROM supervisor_milestones WHERE id = ?')
-        .get(milestoneId) as
-        | { id: string; supervisor_user_id: string; student_user_id: string }
-        | undefined;
-
-      if (!existing) {
-        res.status(404).json({ error: 'Deadline or milestone not found' });
-        return;
-      }
-
-      if (
-        actor.role !== 'admin' &&
-        existing.supervisor_user_id !== actor.id &&
-        !isSupervisorOfStudent(actor.id, existing.student_user_id)
-      ) {
-        res.status(403).json({ error: 'Permission denied' });
-        return;
-      }
-
-      db.prepare('DELETE FROM supervisor_milestones WHERE id = ?').run(milestoneId);
-      res.json({ ok: true, data: hydrateStudentSupervisionData(existing.student_user_id) });
-    }
-  );
-
-  router.get('/supervision/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    const user = req.user!;
-    res.json(hydrateStudentSupervisionData(user.id) satisfies StudentSupervisionOverview);
   });
 
   return router;

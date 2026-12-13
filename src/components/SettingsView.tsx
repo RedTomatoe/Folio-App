@@ -14,8 +14,6 @@ import {
   RefreshCw,
   Save,
   ShieldAlert,
-  Sparkles,
-  Trash2,
   User as UserIcon,
   X,
 } from 'lucide-react';
@@ -146,10 +144,6 @@ export function SettingsView({
   const [generatingKey, setGeneratingKey] = useState(false);
   const [copiedRecoveryKey, setCopiedRecoveryKey] = useState(false);
   const [versionInfo, setVersionInfo] = useState<AppVersionInfo | null>(null);
-
-  // Personal Gemini API key state
-  const [geminiApiKeyInput, setGeminiApiKeyInput] = useState('');
-  const [savingGeminiKey, setSavingGeminiKey] = useState(false);
 
   useEffect(() => {
     setProfileName(currentUser.displayName);
@@ -444,35 +438,6 @@ export function SettingsView({
     }
   }
 
-  async function handleSaveGeminiKey(e: React.FormEvent) {
-    e.preventDefault();
-    if (!geminiApiKeyInput.trim()) return;
-    setSavingGeminiKey(true);
-    try {
-      const res = await api.saveGeminiKey(geminiApiKeyInput.trim());
-      setGeminiApiKeyInput('');
-      onUserUpdated(res.user);
-      onNotify(`Saved personal Gemini API key (${res.hint})`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not save Gemini API key');
-    } finally {
-      setSavingGeminiKey(false);
-    }
-  }
-
-  async function handleClearGeminiKey() {
-    setSavingGeminiKey(true);
-    try {
-      const res = await api.deleteGeminiKey();
-      onUserUpdated(res.user);
-      onNotify('Removed your personal Gemini API key');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not remove Gemini API key');
-    } finally {
-      setSavingGeminiKey(false);
-    }
-  }
-
   return (
     <div className="max-w-5xl mx-auto px-8 py-8 space-y-8">
       <div className="pb-5 border-b border-slate-200">
@@ -630,16 +595,9 @@ export function SettingsView({
               )}
               <optgroup label="Workspace Views">
                 <option value="scholar">Scholar Search</option>
-                <option value="feeds">Journal RSS Feeds</option>
                 <option value="citations">Citations &amp; My Collections</option>
                 <option value="messages">Group Boards &amp; Messages</option>
                 <option value="badges">Reading Progress &amp; Badges</option>
-                {(currentUser.role === 'supervisor' || currentUser.role === 'admin') && (
-                  <option value="supervisor">Supervisor Workspace</option>
-                )}
-                {currentUser.role === 'member' && (
-                  <option value="supervision">My Supervision</option>
-                )}
               </optgroup>
             </select>
           </div>
@@ -709,73 +667,6 @@ export function SettingsView({
             <Save className="w-3.5 h-3.5" />
             {savingProfile ? 'Saving...' : 'Save Profile & Preferences'}
           </button>
-        </div>
-      </form>
-
-      {/* Personal Gemini API Key */}
-      <form
-        onSubmit={handleSaveGeminiKey}
-        className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
-          <div className="space-y-0.5">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-blue-900" />
-              <h2 className="font-display text-base font-semibold text-slate-900">
-                Personal Gemini API Key
-              </h2>
-            </div>
-            <p className="text-xs text-slate-600">
-              AI metadata extraction requires your own Gemini API key. Keys are encrypted at rest
-              on the server and never shared with other users or returned to the browser.
-            </p>
-          </div>
-
-          {currentUser.geminiConfigured ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md font-mono">
-              Configured ({currentUser.geminiKeyHint || 'saved'})
-            </span>
-          ) : (
-            <span className="text-xs text-amber-700 font-medium">Not configured</span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <input
-            type="password"
-            value={geminiApiKeyInput}
-            onChange={(e) => setGeminiApiKeyInput(e.target.value)}
-            placeholder={
-              currentUser.geminiConfigured
-                ? 'Enter a new Gemini API key to replace your existing key'
-                : 'Paste your Gemini API key (e.g. AIza...)'
-            }
-            autoComplete="new-password"
-            className="flex-1 min-w-[260px] px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
-          />
-          <button
-            type="submit"
-            disabled={savingGeminiKey || geminiApiKeyInput.trim().length < 20}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5" />
-            {savingGeminiKey
-              ? 'Saving...'
-              : currentUser.geminiConfigured
-                ? 'Replace Key'
-                : 'Save Key'}
-          </button>
-          {currentUser.geminiConfigured && (
-            <button
-              type="button"
-              disabled={savingGeminiKey}
-              onClick={() => void handleClearGeminiKey()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Remove Key
-            </button>
-          )}
         </div>
       </form>
 
@@ -1137,14 +1028,14 @@ export function SettingsView({
               />
               <div>
                 <span className="font-medium text-slate-900">
-                  Allow Per-User AI Extraction Fallback{' '}
+                  Optional: AI Extraction Fallback{' '}
                   <span className="text-slate-500 font-normal">
-                    (Uses each user&rsquo;s personal Gemini key)
+                    ({settings?.geminiConfigured ? 'Server key active' : 'Optional server key not set'})
                   </span>
                 </span>
                 <p className="text-slate-500 mt-0.5">
-                  Automatically invoked when local PDF parsing and Crossref leave title, authors,
-                  or year incomplete and the uploading user has saved their personal Gemini API key.
+                  Automatically used only when local PDF parsing and Crossref leave title, authors,
+                  or year incomplete.
                 </p>
               </div>
             </label>

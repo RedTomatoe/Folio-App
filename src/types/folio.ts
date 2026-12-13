@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'supervisor' | 'member';
+export type UserRole = 'admin' | 'member';
 
 export type AcademicAvatarId =
   | 'atom'
@@ -39,8 +39,6 @@ export interface UserPublic {
   defaultCollection: string;
   folderStructure: FolderStructure;
   namingPattern: NamingPattern;
-  geminiConfigured: boolean;
-  geminiKeyHint: string;
 }
 
 export interface TagItem {
@@ -226,8 +224,6 @@ export type AuthorCitationStyle =
   | 'ris'
   | 'custom';
 
-export type CitationTemplateSourceType = 'builtin' | 'template' | 'zotero' | 'upload';
-
 export interface CitationTemplate {
   id: string;
   name: string;
@@ -236,19 +232,7 @@ export interface CitationTemplate {
   etAlThreshold: number;
   authorStyle: AuthorCitationStyle;
   isBuiltIn: boolean;
-  sourceType: CitationTemplateSourceType;
-  zoteroStyleId?: string;
   createdAt: string;
-}
-
-export interface ZoteroStyleCatalogEntry {
-  id: string;
-  title: string;
-  styleUrl: string;
-  updatedAt?: string;
-  categories?: string[];
-  fields?: string[];
-  dependent?: boolean;
 }
 
 export interface LibrarySettings {
@@ -277,11 +261,7 @@ export interface AuthStatusResponse {
   user: UserPublic | null;
 }
 
-export type NotificationType =
-  | 'paper_shared'
-  | 'comment_mention'
-  | 'group_reading_now'
-  | 'supervisor_milestone';
+export type NotificationType = 'paper_shared' | 'comment_mention' | 'group_reading_now';
 
 export interface NotificationItem {
   id: string;
@@ -501,163 +481,4 @@ export interface AppVersionInfo {
   channel: string;
   iteration: number;
   commit?: string;
-}
-
-export interface RssFeed {
-  id: string;
-  userId: string;
-  title: string;
-  feedUrl: string;
-  siteUrl: string;
-  isEnabled: boolean;
-  lastFetchedAt: string | null;
-  lastError: string;
-  entryCount: number;
-  unreadCount: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface RssEntry {
-  id: string;
-  feedId: string;
-  feedTitle: string;
-  guid: string;
-  title: string;
-  linkUrl: string;
-  author: string;
-  summary: string;
-  publishedAt: string;
-  isBookmarked: boolean;
-  isRead: boolean;
-  createdAt: string;
-}
-
-export type AcademicDegree = 'Honours' | 'Masters' | 'Doctorate' | 'Postdoc';
-export type SupervisionRelationship = 'primary' | 'co_supervisor';
-export type SupervisorMilestoneCategory =
-  | 'chapter'
-  | 'meeting'
-  | 'reading'
-  | 'submission'
-  | 'report'
-  | 'other';
-export type SupervisorMilestoneStatus = 'pending' | 'completed';
-
-export interface SupervisorBrief {
-  userId: string;
-  username: string;
-  displayName: string;
-  email: string;
-  avatarId: AcademicAvatarId;
-  role: UserRole;
-  relationshipType: SupervisionRelationship;
-}
-
-export interface StudentAssignedPaper {
-  id: string;
-  paperId: string;
-  title: string;
-  authors: Author[];
-  year: number | null;
-  venue: string;
-  note: string;
-  assignedByUserId: string;
-  assignedByUsername: string;
-  assignedByDisplayName: string;
-  assignedAt: string;
-  isRead: boolean;
-  readAt: string | null;
-}
-
-export interface SupervisorMilestone {
-  id: string;
-  supervisorUserId: string;
-  supervisorUsername: string;
-  supervisorDisplayName: string;
-  studentUserId: string;
-  studentUsername: string;
-  studentDisplayName: string;
-  title: string;
-  category: SupervisorMilestoneCategory;
-  dueDate: string;
-  dueTime: string;
-  notes: string;
-  linkedPaperId: string | null;
-  linkedPaperTitle: string | null;
-  status: SupervisorMilestoneStatus;
-  completedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface StudentReadingActivitySummary {
-  papersReadAllTime: number;
-  papersReadThisYear: number;
-  lastReadAt: string | null;
-  assignedTotal: number;
-  assignedReadCount: number;
-}
-
-export interface SupervisorStudentRecord {
-  studentId: string;
-  username: string;
-  displayName: string;
-  email: string;
-  avatarId: AcademicAvatarId;
-  isActive: boolean;
-  degree: AcademicDegree;
-  expectedStartDate: string;
-  expectedCompletionDate: string;
-  notes: string;
-  primarySupervisor: SupervisorBrief | null;
-  coSupervisors: SupervisorBrief[];
-  myRelationship: SupervisionRelationship | null;
-  readingActivity: StudentReadingActivitySummary;
-  assignedPapers: StudentAssignedPaper[];
-  milestones: SupervisorMilestone[];
-}
-
-export interface SupervisorAssignablePaper {
-  id: string;
-  title: string;
-  authors: Author[];
-  year: number | null;
-  venue: string;
-}
-
-export interface SupervisorOption {
-  id: string;
-  username: string;
-  displayName: string;
-  avatarId: AcademicAvatarId;
-  role: UserRole;
-}
-
-export interface SupervisorOverviewResponse {
-  students: SupervisorStudentRecord[];
-  allSupervisors: SupervisorOption[];
-  assignablePapers: SupervisorAssignablePaper[];
-  summary: {
-    supervisedCount: number;
-    totalStudents: number;
-    totalAssignedPapers: number;
-    completedAssignedPapers: number;
-    upcomingMilestonesCount: number;
-    overdueMilestonesCount: number;
-  };
-}
-
-export interface StudentSupervisionOverview {
-  profile: {
-    degree: AcademicDegree;
-    expectedStartDate: string;
-    expectedCompletionDate: string;
-    notes: string;
-  };
-  primarySupervisor: SupervisorBrief | null;
-  coSupervisors: SupervisorBrief[];
-  readingActivity: StudentReadingActivitySummary;
-  assignedPapers: StudentAssignedPaper[];
-  milestones: SupervisorMilestone[];
 }

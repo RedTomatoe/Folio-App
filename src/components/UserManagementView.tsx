@@ -204,7 +204,6 @@ export function UserManagementView({
   }
 
   const adminCount = users.filter((u) => u.role === 'admin' && u.isActive).length;
-  const supervisorCount = users.filter((u) => u.role === 'supervisor' && u.isActive).length;
   const activeCount = users.filter((u) => u.isActive).length;
 
   return (
@@ -213,8 +212,8 @@ export function UserManagementView({
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">User Management</h1>
           <p className="text-sm text-slate-600 mt-1">
-            Create accounts for researchers, students, and supervisors, manage recovery emails and
-            roles, and issue password reset codes.
+            Create accounts for researchers and collaborators, manage recovery emails and roles,
+            and issue password reset codes.
           </p>
         </div>
 
@@ -229,12 +228,6 @@ export function UserManagementView({
             <span className="text-slate-400">Active: </span>
             <span className="font-mono font-semibold text-slate-900 tabular-nums">
               {activeCount}
-            </span>
-          </div>
-          <div>
-            <span className="text-slate-400">Supervisors: </span>
-            <span className="font-mono font-semibold text-slate-900 tabular-nums">
-              {supervisorCount}
             </span>
           </div>
           <div>
@@ -355,9 +348,8 @@ export function UserManagementView({
                   onChange={(e) => setRole(e.target.value as UserRole)}
                   className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
                 >
-                  <option value="member">Member / Student (Read, Upload, Comment, Share own)</option>
-                  <option value="supervisor">Supervisor (Manage students, assignments, deadlines)</option>
-                  <option value="admin">Administrator (Full system &amp; supervisor control)</option>
+                  <option value="member">Member (Read, Upload, Comment, Share own)</option>
+                  <option value="admin">Administrator (Full system & user control)</option>
                 </select>
               </div>
 
@@ -442,8 +434,7 @@ export function UserManagementView({
                               }
                               className="px-2 py-1 text-xs bg-white border border-slate-200 rounded disabled:bg-slate-50 disabled:text-slate-600"
                             >
-                              <option value="member">Member (Student)</option>
-                              <option value="supervisor">Supervisor</option>
+                              <option value="member">Member</option>
                               <option value="admin">Admin</option>
                             </select>
                           </div>

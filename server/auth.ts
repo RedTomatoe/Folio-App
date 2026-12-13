@@ -71,9 +71,7 @@ export function getUserFromToken(
     .prepare(
       `SELECT u.id, u.username, u.display_name, u.email, u.role, u.is_active,
               u.avatar_id, u.default_citation_template_id, u.default_collection,
-              u.folder_structure, u.naming_pattern, u.gemini_key_hint,
-              CASE WHEN u.encrypted_gemini_key IS NOT NULL AND u.encrypted_gemini_key != '' THEN 1 ELSE 0 END AS has_gemini_key,
-              u.created_at, s.expires_at
+              u.folder_structure, u.naming_pattern, u.created_at, s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`
@@ -121,22 +119,6 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
   next();
 }
 
-export function requireSupervisorOrAdmin(
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction
-): void {
-  if (!req.user) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  if (req.user.role !== 'admin' && req.user.role !== 'supervisor') {
-    res.status(403).json({ error: 'Supervisor or administrator access required' });
-    return;
-  }
-  next();
-}
-
 export function getUserCount(): number {
   const row = db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number };
   return row.count;
@@ -169,13 +151,6 @@ export function getPaperAccess(
   }
   if (paper.owner_id === user.id) {
     return { canRead: true, canEdit: true, mentionShared: false };
-  }
-
-  const dismissed = db
-    .prepare('SELECT 1 AS hit FROM paper_dismissals WHERE paper_id = ? AND user_id = ? LIMIT 1')
-    .get(paperId, user.id) as { hit: number } | undefined;
-  if (dismissed) {
-    return { canRead: false, canEdit: false, mentionShared: false };
   }
 
   const share = db
