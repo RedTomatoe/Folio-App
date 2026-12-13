@@ -4,6 +4,26 @@ import type {
   CitationSource,
   CitationTemplate,
 } from '../types/folio.ts';
+import { api } from './api.ts';
+
+export function isCslTemplate(template?: CitationTemplate | null): boolean {
+  return Boolean(
+    template && (template.sourceType === 'zotero' || template.sourceType === 'upload')
+  );
+}
+
+function toMinimalCitationSource(s: CitationSource): CitationSource {
+  return {
+    title: s.title || '',
+    authors: Array.isArray(s.authors) ? s.authors : [],
+    year: s.year ?? null,
+    venue: s.venue || '',
+    volume: s.volume || '',
+    issue: s.issue || '',
+    pages: s.pages || '',
+    doi: s.doi || '',
+  };
+}
 
 export function parseAuthorNamesToObjects(names: string[]): Author[] {
   return (names || [])
@@ -223,6 +243,7 @@ const FALLBACK_BIBTEX_TEMPLATE: CitationTemplate = {
   etAlThreshold: 50,
   authorStyle: 'bibtex',
   isBuiltIn: true,
+  sourceType: 'builtin',
   createdAt: '',
 };
 
@@ -235,6 +256,7 @@ const FALLBACK_RIS_TEMPLATE: CitationTemplate = {
   etAlThreshold: 50,
   authorStyle: 'ris',
   isBuiltIn: true,
+  sourceType: 'builtin',
   createdAt: '',
 };
 
@@ -259,6 +281,33 @@ export function formatCitationListPlainText(
   template: CitationTemplate
 ): string {
   return sources.map((s) => formatPaperCitation(s, template)).join('\n\n');
+}
+
+export async function formatCitationsResolved(
+  sources: CitationSource[],
+  template: CitationTemplate,
+  overrideEtAl?: number
+): Promise<string[]> {
+  if (sources.length === 0) return [];
+  if (isCslTemplate(template)) {
+    const res = await api.formatCitations(
+      template.id,
+      sources.map(toMinimalCitationSource)
+    );
+    if (!res.useClientFormatter && Array.isArray(res.citations) && res.citations.length > 0) {
+      return res.citations;
+    }
+  }
+  return sources.map((s) => formatPaperCitation(s, template, overrideEtAl));
+}
+
+export async function formatCitationListResolved(
+  sources: CitationSource[],
+  template: CitationTemplate,
+  overrideEtAl?: number
+): Promise<string> {
+  const list = await formatCitationsResolved(sources, template, overrideEtAl);
+  return list.join('\n\n');
 }
 
 export function downloadTextFile(filename: string, content: string): void {

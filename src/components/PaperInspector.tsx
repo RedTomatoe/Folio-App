@@ -19,6 +19,7 @@ import {
   Sparkles,
   Star,
   Trash2,
+  UserMinus,
   Users,
   X,
 } from 'lucide-react';
@@ -28,7 +29,9 @@ import {
   buildCiteKey,
   downloadTextFile,
   findExportTemplate,
+  formatCitationsResolved,
   formatPaperCitation,
+  isCslTemplate,
 } from '../lib/citationFormatter.ts';
 import {
   GoogleSignInButton,
@@ -77,6 +80,7 @@ interface PaperInspectorProps {
   onToggleRead?: (paper: PaperRecord) => void;
   onPaperUpdated: (updated: PaperRecord) => void;
   onPaperDeleted: (paperId: string) => void;
+  onRemoveSharedPaper?: (paper: PaperRecord) => void;
   onCommentsChanged: (comments: PaperComment[]) => void;
   onRatingsUpdated: (summary: PaperRatingSummary, ratings: PaperRatingEntry[]) => void;
   onCollectionsChanged: () => void;
@@ -106,6 +110,7 @@ export function PaperInspector({
   onToggleRead,
   onPaperUpdated,
   onPaperDeleted,
+  onRemoveSharedPaper,
   onCommentsChanged,
   onRatingsUpdated,
   onCollectionsChanged,
@@ -170,6 +175,7 @@ export function PaperInspector({
   const [selectedShareUserId, setSelectedShareUserId] = useState('');
   const [selectedSharePerm, setSelectedSharePerm] = useState<SharePermission>('read');
   const [savingShares, setSavingShares] = useState(false);
+  const [removingShared, setRemovingShared] = useState(false);
 
   // Citation state
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
@@ -177,6 +183,8 @@ export function PaperInspector({
   );
   const [etAlOverride, setEtAlOverride] = useState<number>(3);
   const [copiedCite, setCopiedCite] = useState(false);
+  const [cslCitation, setCslCitation] = useState('');
+  const [cslLoading, setCslLoading] = useState(false);
 
   // Delete confirmation & Citation collection modal state
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -249,10 +257,42 @@ export function PaperInspector({
     [templates, selectedTemplateId]
   );
 
+  const activeIsCsl = isCslTemplate(activeTemplate);
+
+  useEffect(() => {
+    if (!activeTemplate || !activeIsCsl) {
+      setCslCitation('');
+      setCslLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setCslLoading(true);
+    void formatCitationsResolved([paper], activeTemplate)
+      .then(([rendered]) => {
+        if (!cancelled) {
+          setCslCitation(rendered || '');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCslCitation('Unable to format CSL citation');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCslLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paper, activeTemplate, activeIsCsl]);
+
   const formattedCitation = useMemo(() => {
     if (!activeTemplate) return '';
+    if (activeIsCsl) return cslCitation;
     return formatPaperCitation(paper, activeTemplate, etAlOverride);
-  }, [paper, activeTemplate, etAlOverride]);
+  }, [paper, activeTemplate, activeIsCsl, cslCitation, etAlOverride]);
 
   const mentionSuggestions = useMemo(() => {
     if (mentionQuery === null) return [];
@@ -310,6 +350,24 @@ export function PaperInspector({
       onNotify(err instanceof Error ? err.message : 'Re-extraction failed');
     } finally {
       setReextracting(null);
+    }
+  }
+
+  async function handleRemoveSharedFromLibrary() {
+    if (isOwner) return;
+    setRemovingShared(true);
+    try {
+      await api.dismissSharedPaper(paper.id);
+      if (onRemoveSharedPaper) {
+        onRemoveSharedPaper(paper);
+      } else {
+        onPaperDeleted(paper.id);
+      }
+      onNotify('Removed shared paper from your library');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not remove shared paper');
+    } finally {
+      setRemovingShared(false);
     }
   }
 
@@ -735,7 +793,7 @@ export function PaperInspector({
                   />
                   Re-extract (Local + Crossref)
                 </button>
-                {settings?.geminiConfigured && (
+                {currentUser.geminiConfigured ? (
                   <button
                     type="button"
                     onClick={() => handleReextract('gemini')}
@@ -744,6 +802,15 @@ export function PaperInspector({
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                     {reextracting === 'gemini' ? 'Extracting...' : 'AI Extract'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings?.()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-slate-400" />
+                    Set Gemini Key for AI Extract
                   </button>
                 )}
               </div>
@@ -1755,6 +1822,29 @@ export function PaperInspector({
                   </p>
                 )}
             </div>
+
+            {!isOwner && (
+              <div className="pt-4 border-t border-slate-200">
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Remove Shared Paper from Your Library
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Removes this shared paper from your library view and unshares any direct link to
+                    your account. The owner&rsquo;s copy is unaffected.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={removingShared}
+                    onClick={() => void handleRemoveSharedFromLibrary()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-50 rounded-md cursor-pointer"
+                  >
+                    <UserMinus className="w-3.5 h-3.5" />
+                    {removingShared ? 'Removing...' : 'Remove from My Library'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1782,14 +1872,20 @@ export function PaperInspector({
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Max Authors Before &ldquo;et al.&rdquo;
                 </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={etAlOverride}
-                  onChange={(e) => setEtAlOverride(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
-                />
+                {activeIsCsl ? (
+                  <div className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-500">
+                    Managed by CSL style specification
+                  </div>
+                ) : (
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={etAlOverride}
+                    onChange={(e) => setEtAlOverride(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                  />
+                )}
               </div>
             </div>
 
@@ -1799,7 +1895,7 @@ export function PaperInspector({
 
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4">
               <pre className="text-xs text-slate-900 whitespace-pre-wrap break-words font-mono leading-relaxed">
-                {formattedCitation}
+                {cslLoading ? 'Formatting citation via CSL...' : formattedCitation}
               </pre>
             </div>
 

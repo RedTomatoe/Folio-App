@@ -20,6 +20,7 @@ import {
   FilePlus2,
   FolderPlus,
   FolderSync,
+  GraduationCap,
   KeyRound,
   LogOut,
   Mail,
@@ -30,13 +31,16 @@ import {
   Pin,
   Plus,
   RotateCcw,
+  Rss,
   Search,
   Share2,
+  SlidersHorizontal,
   Star,
   Tag,
   Trash2,
   Upload,
   User as UserIcon,
+  UserMinus,
   X,
 } from 'lucide-react';
 import { AcademicAvatar } from './components/AcademicAvatar.tsx';
@@ -49,7 +53,10 @@ import { MessagesView } from './components/MessagesView.tsx';
 import { NotificationsBox } from './components/NotificationsBox.tsx';
 import { PaperInspector } from './components/PaperInspector.tsx';
 import { PdfReaderPane, type PendingTextSelection } from './components/PdfReaderPane.tsx';
+import { RssFeedsView } from './components/RssFeedsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { StudentSupervisionView } from './components/StudentSupervisionView.tsx';
+import { SupervisorView } from './components/SupervisorView.tsx';
 import { TagManagerModal } from './components/TagManagerModal.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
 import { UserManagementView } from './components/UserManagementView.tsx';
@@ -61,6 +68,7 @@ import {
   findExportTemplate,
   formatAuthorsSummary,
   formatCitationListPlainText,
+  formatCitationListResolved,
 } from './lib/citationFormatter.ts';
 import { copyTextToClipboard } from './lib/clipboard.ts';
 import { signOutGoogleDrive } from './lib/googleDriveAuth.tsx';
@@ -86,9 +94,12 @@ import type {
 type NavView =
   | 'library'
   | 'scholar'
+  | 'feeds'
   | 'citations'
   | 'messages'
   | 'badges'
+  | 'supervisor'
+  | 'supervision'
   | 'users'
   | 'settings';
 type LibraryScope =
@@ -100,7 +111,7 @@ type LibraryScope =
   | 'mentions'
   | 'review'
   | 'bin';
-type SidebarSectionKey = 'collections' | 'citations' | 'years' | 'tags';
+type SidebarSectionKey = 'collections' | 'citations' | 'filters';
 
 const SIDEBAR_SECTIONS_KEY = 'folio_sidebar_sections_v1';
 
@@ -108,8 +119,7 @@ function loadSidebarSections(): Record<SidebarSectionKey, boolean> {
   const fallback: Record<SidebarSectionKey, boolean> = {
     collections: true,
     citations: true,
-    years: true,
-    tags: true,
+    filters: true,
   };
   try {
     const raw = localStorage.getItem(SIDEBAR_SECTIONS_KEY);
@@ -118,8 +128,7 @@ function loadSidebarSections(): Record<SidebarSectionKey, boolean> {
     return {
       collections: parsed.collections ?? true,
       citations: parsed.citations ?? true,
-      years: parsed.years ?? true,
-      tags: parsed.tags ?? true,
+      filters: parsed.filters ?? true,
     };
   } catch {
     return fallback;
@@ -137,6 +146,9 @@ export default function App() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [selectedTag, setSelectedTag] = useState<string>('');
+  const [minRatingFilter, setMinRatingFilter] = useState<string>('');
+  const [readStatusFilter, setReadStatusFilter] = useState<'all' | 'read' | 'unread'>('all');
+  const [needsReviewFilter, setNeedsReviewFilter] = useState<'all' | 'true' | 'false'>('all');
   const [sortBy, setSortBy] = useState<'addedAt' | 'year' | 'title' | 'author' | 'rating'>('addedAt');
 
   const [papers, setPapers] = useState<PaperRecord[]>([]);
@@ -339,11 +351,21 @@ export default function App() {
         const pref = currentUser.defaultCollection || 'all';
         if (
           pref === 'scholar' ||
+          pref === 'feeds' ||
           pref === 'citations' ||
           pref === 'messages' ||
           pref === 'badges'
         ) {
           setNavView(pref);
+          setSelectedCitationCollectionId(null);
+        } else if (
+          pref === 'supervisor' &&
+          (currentUser.role === 'supervisor' || currentUser.role === 'admin')
+        ) {
+          setNavView('supervisor');
+          setSelectedCitationCollectionId(null);
+        } else if (pref === 'supervision' && currentUser.role === 'member') {
+          setNavView('supervision');
           setSelectedCitationCollectionId(null);
         } else if (pref.startsWith('collection:')) {
           const targetColId = pref.slice('collection:'.length);
@@ -424,6 +446,9 @@ export default function App() {
           year: selectedYear,
           tag: selectedTag,
           sort: sortBy,
+          minRating: minRatingFilter,
+          readStatus: readStatusFilter,
+          needsReview: needsReviewFilter,
         }),
         api.getFacets(),
       ]);
@@ -434,7 +459,19 @@ export default function App() {
     } finally {
       setLoadingPapers(false);
     }
-  }, [currentUser, debouncedQuery, scope, selectedYear, selectedTag, sortBy, notify, loadBinPapers]);
+  }, [
+    currentUser,
+    debouncedQuery,
+    scope,
+    selectedYear,
+    selectedTag,
+    sortBy,
+    minRatingFilter,
+    readStatusFilter,
+    needsReviewFilter,
+    notify,
+    loadBinPapers,
+  ]);
 
   useEffect(() => {
     if (currentUser) {
@@ -473,7 +510,25 @@ export default function App() {
     setSelectedBinIds(new Set());
     setBatchTagOpen(false);
     setBatchTagInput('');
-  }, [scope, selectedYear, selectedTag, debouncedQuery, selectedCitationCollectionId]);
+  }, [
+    scope,
+    selectedYear,
+    selectedTag,
+    minRatingFilter,
+    readStatusFilter,
+    needsReviewFilter,
+    debouncedQuery,
+    selectedCitationCollectionId,
+  ]);
+
+  function resetLibraryFilters() {
+    setSelectedYear(null);
+    setSelectedTag('');
+    setMinRatingFilter('');
+    setReadStatusFilter('all');
+    setNeedsReviewFilter('all');
+    setSearchQuery('');
+  }
 
   function toggleSidebarSection(key: SidebarSectionKey) {
     setSidebarSections((prev) => {
@@ -651,6 +706,14 @@ export default function App() {
       }
     }
 
+    if (item.type === 'supervisor_milestone') {
+      readerReturnRef.current = null;
+      setSelectedCitationCollectionId(null);
+      setSelectedPaper(null);
+      setNavView(currentUser?.role === 'member' ? 'supervision' : 'supervisor');
+      return;
+    }
+
     if (!selectedPaper) {
       readerReturnRef.current = { navView, selectedCitationCollectionId };
     }
@@ -734,6 +797,9 @@ export default function App() {
     setDebouncedQuery('');
     setSelectedYear(null);
     setSelectedTag('');
+    setMinRatingFilter('');
+    setReadStatusFilter('all');
+    setNeedsReviewFilter('all');
     setSelectedCitationCollectionId(null);
     setSelectedPaperIds(new Set());
     setSelectedBinIds(new Set());
@@ -911,6 +977,41 @@ export default function App() {
     }
   }
 
+  async function handleDismissSharedPaper(paper: PaperRecord) {
+    try {
+      await api.dismissSharedPaper(paper.id);
+      setSelectedPaperIds((prev) => {
+        if (!prev.has(paper.id)) return prev;
+        const next = new Set(prev);
+        next.delete(paper.id);
+        return next;
+      });
+      await loadPapers();
+      notify(`Removed "${paper.title}" from your library`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not remove shared paper');
+    }
+  }
+
+  async function handleBatchDismissShared() {
+    if (!currentUser) return;
+    const sharedIds = papers
+      .filter((p) => selectedPaperIds.has(p.id) && p.ownerId !== currentUser.id)
+      .map((p) => p.id);
+    if (sharedIds.length === 0) return;
+    setBatchWorking(true);
+    try {
+      const res = await api.batchDismissSharedPapers(sharedIds);
+      setSelectedPaperIds(new Set());
+      await loadPapers();
+      notify(`Removed ${res.dismissedCount} shared paper(s) from your library`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not remove shared papers');
+    } finally {
+      setBatchWorking(false);
+    }
+  }
+
   async function handleRestoreBinPapers(ids: string[]) {
     if (ids.length === 0) return;
     setBinWorking(true);
@@ -1076,19 +1177,23 @@ export default function App() {
     sourceKey: 'batch' | 'collection'
   ) {
     if (!activeCiteTemplate || targetPapers.length === 0) return;
-    const text = formatCitationListPlainText(targetPapers, activeCiteTemplate);
-    const ok = await copyTextToClipboard(text);
-    if (!ok) {
-      notify('Could not write citations to clipboard');
-      return;
+    try {
+      const text = await formatCitationListResolved(targetPapers, activeCiteTemplate);
+      const ok = await copyTextToClipboard(text);
+      if (!ok) {
+        notify('Could not write citations to clipboard');
+        return;
+      }
+      setCopiedCiteKey(sourceKey);
+      setTimeout(() => {
+        setCopiedCiteKey((prev) => (prev === sourceKey ? null : prev));
+      }, 1800);
+      notify(
+        `Copied ${targetPapers.length} ${targetPapers.length === 1 ? 'citation' : 'citations'} (${activeCiteTemplate.name})`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not format citations');
     }
-    setCopiedCiteKey(sourceKey);
-    setTimeout(() => {
-      setCopiedCiteKey((prev) => (prev === sourceKey ? null : prev));
-    }, 1800);
-    notify(
-      `Copied ${targetPapers.length} ${targetPapers.length === 1 ? 'citation' : 'citations'} (${activeCiteTemplate.name})`
-    );
   }
 
   function handleBatchExport(ext: 'bib' | 'ris') {
@@ -1276,6 +1381,18 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setNavView('feeds')}
+            className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              navView === 'feeds'
+                ? 'border-blue-900 text-slate-900'
+                : 'border-transparent hover:text-slate-900'
+            }`}
+          >
+            <Rss className="w-3.5 h-3.5" />
+            <span>Feeds</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setNavView('citations')}
             className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
               navView === 'citations'
@@ -1316,6 +1433,34 @@ export default function App() {
           >
             <span>Badges</span>
           </button>
+          {(currentUser.role === 'supervisor' || currentUser.role === 'admin') && (
+            <button
+              type="button"
+              onClick={() => setNavView('supervisor')}
+              className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                navView === 'supervisor'
+                  ? 'border-blue-900 text-slate-900'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <GraduationCap className="w-3.5 h-3.5" />
+              <span>Supervisor</span>
+            </button>
+          )}
+          {currentUser.role === 'member' && (
+            <button
+              type="button"
+              onClick={() => setNavView('supervision')}
+              className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                navView === 'supervision'
+                  ? 'border-blue-900 text-slate-900'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <GraduationCap className="w-3.5 h-3.5" />
+              <span>My Supervision</span>
+            </button>
+          )}
           {currentUser.role === 'admin' && (
             <button
               type="button"
@@ -1396,7 +1541,11 @@ export default function App() {
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         <span className="font-mono">@{currentUser.username}</span> ·{' '}
-                        {currentUser.role === 'admin' ? 'Administrator' : 'Member'}
+                        {currentUser.role === 'admin'
+                          ? 'Administrator'
+                          : currentUser.role === 'supervisor'
+                            ? 'Supervisor'
+                            : 'Member'}
                       </div>
                       {currentUser.email && (
                         <div className="text-[11px] text-slate-500 truncate mt-0.5">
@@ -1753,161 +1902,268 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Section 3: Years */}
-                {facets.years.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200/80">
-                    <div className="flex items-center justify-between px-2 py-1">
-                      <button
-                        type="button"
-                        onClick={() => toggleSidebarSection('years')}
-                        className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 uppercase tracking-wide cursor-pointer"
-                      >
-                        {sidebarSections.years ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-                        )}
-                        Years
-                      </button>
-                      {selectedYear && (
+                {/* Section 3: Grouped Library Filters */}
+                {(() => {
+                  const activeFilterCount =
+                    (selectedYear ? 1 : 0) +
+                    (selectedTag ? 1 : 0) +
+                    (minRatingFilter ? 1 : 0) +
+                    (readStatusFilter !== 'all' ? 1 : 0) +
+                    (needsReviewFilter !== 'all' ? 1 : 0);
+
+                  return (
+                    <div className="pt-2 border-t border-slate-200/80">
+                      <div className="flex items-center justify-between px-2 py-1">
                         <button
                           type="button"
-                          onClick={() => setSelectedYear(null)}
-                          className="text-[11px] text-blue-900 hover:underline cursor-pointer"
+                          onClick={() => toggleSidebarSection('filters')}
+                          className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 uppercase tracking-wide cursor-pointer"
                         >
-                          Clear
+                          {sidebarSections.filters ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                          )}
+                          <SlidersHorizontal className="w-3 h-3 text-slate-400" />
+                          <span>Filters</span>
+                          {activeFilterCount > 0 && (
+                            <span className="px-1.5 py-0.2 bg-blue-900 text-white text-[10px] font-mono tabular-nums rounded">
+                              {activeFilterCount}
+                            </span>
+                          )}
                         </button>
-                      )}
-                    </div>
-                    {sidebarSections.years && (
-                      <div className="mt-1 space-y-0.5 text-xs">
-                        {facets.years.slice(0, 8).map((y) => {
-                          const active = !activeCitationCollection && selectedYear === y.year;
-                          return (
-                            <button
-                              key={y.year}
-                              type="button"
-                              onClick={() => {
+                        {activeFilterCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={resetLibraryFilters}
+                            className="text-[11px] text-blue-900 hover:underline cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      {sidebarSections.filters && (
+                        <div className="mt-2 space-y-3.5 px-1 text-xs">
+                          {/* Reading Status */}
+                          <div>
+                            <div className="px-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
+                              Read Status
+                            </div>
+                            <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-200/70 rounded-md">
+                              {(
+                                [
+                                  { id: 'all', label: 'All' },
+                                  { id: 'unread', label: 'Unread' },
+                                  { id: 'read', label: 'Read' },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCitationCollectionId(null);
+                                    setSelectedPaper(null);
+                                    if (scope === 'bin') setScope('all');
+                                    setReadStatusFilter(opt.id);
+                                  }}
+                                  className={`py-1 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                                    readStatusFilter === opt.id
+                                      ? 'bg-white text-blue-900 shadow-xs'
+                                      : 'text-slate-600 hover:text-slate-900'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Minimum Rating */}
+                          <div>
+                            <div className="px-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
+                              Rating
+                            </div>
+                            <select
+                              aria-label="Filter by minimum rating"
+                              value={minRatingFilter}
+                              onChange={(e) => {
                                 setSelectedCitationCollectionId(null);
                                 setSelectedPaper(null);
-                                setSelectedYear((prev) => (prev === y.year ? null : y.year));
+                                if (scope === 'bin') setScope('all');
+                                setMinRatingFilter(e.target.value);
                               }}
-                              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
-                                active
-                                  ? 'bg-white text-blue-900 font-semibold border border-slate-200'
-                                  : 'text-slate-700 hover:bg-slate-100'
-                              }`}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-700"
                             >
-                              <span className="inline-flex items-center gap-2 font-mono tabular-nums">
-                                <Calendar
-                                  className={`w-3.5 h-3.5 shrink-0 ${
-                                    active ? 'text-blue-900' : 'text-slate-400'
-                                  }`}
-                                />
-                                {y.year}
-                              </span>
-                              <span className="font-mono tabular-nums text-slate-400 shrink-0 ml-2">
-                                {y.count}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
+                              <option value="">Any Rating</option>
+                              <option value="5">5★ Exact</option>
+                              <option value="4">4★ & Up</option>
+                              <option value="3">3★ & Up</option>
+                              <option value="unrated">Unrated Only</option>
+                            </select>
+                          </div>
 
-                {/* Section 5: Tags */}
-                {facets.tags.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200/80">
-                    <div className="flex items-center justify-between px-2 py-1">
-                      <button
-                        type="button"
-                        onClick={() => toggleSidebarSection('tags')}
-                        className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 uppercase tracking-wide cursor-pointer"
-                      >
-                        {sidebarSections.tags ? (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
-                        )}
-                        Tags
-                      </button>
-                      {selectedTag && (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedTag('')}
-                          className="text-[11px] text-blue-900 hover:underline cursor-pointer"
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </div>
-                    {sidebarSections.tags && (
-                      <div className="mt-1 space-y-0.5 text-xs">
-                        {facets.tags.map((t) => {
-                          const active = !activeCitationCollection && selectedTag === t.name;
-                          const dropKey = `tag:${t.name}`;
-                          const isHoveredDrop = dragOverTarget === dropKey;
-                          return (
-                            <div
-                              key={t.id}
-                              onDragOver={(e) => {
-                                e.preventDefault();
-                                setDragOverTarget(dropKey);
+                          {/* Review Queue Filter */}
+                          <div>
+                            <div className="px-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
+                              Metadata Review
+                            </div>
+                            <select
+                              aria-label="Filter by metadata review status"
+                              value={needsReviewFilter}
+                              onChange={(e) => {
+                                setSelectedCitationCollectionId(null);
+                                setSelectedPaper(null);
+                                if (scope === 'bin') setScope('all');
+                                setNeedsReviewFilter(e.target.value as 'all' | 'true' | 'false');
                               }}
-                              onDragLeave={() =>
-                                setDragOverTarget((prev) => (prev === dropKey ? null : prev))
-                              }
-                              onDrop={(e) => void handleDropOnTag(e, t.name)}
-                              className={`group w-full flex items-center justify-between px-2 py-1 rounded-md transition-colors ${
-                                isHoveredDrop
-                                  ? 'bg-blue-100 text-blue-950 ring-1 ring-blue-500 font-semibold'
-                                  : active
-                                    ? 'bg-white text-blue-900 font-semibold border border-slate-200'
-                                    : 'text-slate-700 hover:bg-slate-100'
-                              }`}
+                              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md text-slate-700"
                             >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedCitationCollectionId(null);
-                                  setSelectedPaper(null);
-                                  if (scope === 'bin') setScope('all');
-                                  setSelectedTag((prev) => (prev === t.name ? '' : t.name));
-                                }}
-                                className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-0.5"
-                              >
-                                <span
-                                  className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-black/10 truncate max-w-[138px]"
-                                  style={{ backgroundColor: t.bgColor, color: t.textColor }}
-                                >
-                                  #{t.name}
+                              <option value="all">All Papers</option>
+                              <option value="true">Needs Review</option>
+                              <option value="false">Reviewed / Verified</option>
+                            </select>
+                          </div>
+
+                          {/* Years Sub-group */}
+                          {facets.years.length > 0 && (
+                            <div>
+                              <div className="flex items-center justify-between px-1 mb-1">
+                                <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  Years
                                 </span>
-                              </button>
-                              <div className="flex items-center gap-1.5 shrink-0 ml-1">
-                                <button
-                                  type="button"
-                                  title={`Edit tag #${t.name} colors`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setEditingTag(t);
-                                  }}
-                                  className="p-1 text-slate-400 hover:text-blue-900 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                </button>
-                                <span className="font-mono tabular-nums text-slate-400">
-                                  {t.count ?? 0}
-                                </span>
+                                {selectedYear && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedYear(null)}
+                                    className="text-[11px] text-blue-900 hover:underline cursor-pointer"
+                                  >
+                                    Clear
+                                  </button>
+                                )}
+                              </div>
+                              <div className="space-y-0.5">
+                                {facets.years.slice(0, 8).map((y) => {
+                                  const active = !activeCitationCollection && selectedYear === y.year;
+                                  return (
+                                    <button
+                                      key={y.year}
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedCitationCollectionId(null);
+                                        setSelectedPaper(null);
+                                        if (scope === 'bin') setScope('all');
+                                        setSelectedYear((prev) => (prev === y.year ? null : y.year));
+                                      }}
+                                      className={`w-full flex items-center justify-between px-2 py-1 rounded-md transition-colors cursor-pointer ${
+                                        active
+                                          ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                                          : 'text-slate-700 hover:bg-slate-100'
+                                      }`}
+                                    >
+                                      <span className="inline-flex items-center gap-2 font-mono tabular-nums">
+                                        <Calendar
+                                          className={`w-3.5 h-3.5 shrink-0 ${
+                                            active ? 'text-blue-900' : 'text-slate-400'
+                                          }`}
+                                        />
+                                        {y.year}
+                                      </span>
+                                      <span className="font-mono tabular-nums text-slate-400 shrink-0 ml-2">
+                                        {y.count}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
+                          )}
+
+                          {/* Tags Sub-group (Drop Targets + Color Editor) */}
+                          {facets.tags.length > 0 && (
+                            <div>
+                              <div className="flex items-center justify-between px-1 mb-1">
+                                <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  Tags
+                                </span>
+                                {selectedTag && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedTag('')}
+                                    className="text-[11px] text-blue-900 hover:underline cursor-pointer"
+                                  >
+                                    Clear
+                                  </button>
+                                )}
+                              </div>
+                              <div className="space-y-0.5">
+                                {facets.tags.map((t) => {
+                                  const active = !activeCitationCollection && selectedTag === t.name;
+                                  const dropKey = `tag:${t.name}`;
+                                  const isHoveredDrop = dragOverTarget === dropKey;
+                                  return (
+                                    <div
+                                      key={t.id}
+                                      onDragOver={(e) => {
+                                        e.preventDefault();
+                                        setDragOverTarget(dropKey);
+                                      }}
+                                      onDragLeave={() =>
+                                        setDragOverTarget((prev) => (prev === dropKey ? null : prev))
+                                      }
+                                      onDrop={(e) => void handleDropOnTag(e, t.name)}
+                                      className={`group w-full flex items-center justify-between px-1.5 py-1 rounded-md transition-colors ${
+                                        isHoveredDrop
+                                          ? 'bg-blue-100 text-blue-950 ring-1 ring-blue-500 font-semibold'
+                                          : active
+                                            ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                                            : 'text-slate-700 hover:bg-slate-100'
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedCitationCollectionId(null);
+                                          setSelectedPaper(null);
+                                          if (scope === 'bin') setScope('all');
+                                          setSelectedTag((prev) => (prev === t.name ? '' : t.name));
+                                        }}
+                                        className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer py-0.5"
+                                      >
+                                        <span
+                                          className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium border border-black/10 truncate max-w-[132px]"
+                                          style={{ backgroundColor: t.bgColor, color: t.textColor }}
+                                        >
+                                          #{t.name}
+                                        </span>
+                                      </button>
+                                      <div className="flex items-center gap-1.5 shrink-0 ml-1">
+                                        <button
+                                          type="button"
+                                          title={`Edit tag #${t.name} colors`}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setEditingTag(t);
+                                          }}
+                                          className="p-1 text-slate-400 hover:text-blue-900 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                                        >
+                                          <Pencil className="w-3 h-3" />
+                                        </button>
+                                        <span className="font-mono tabular-nums text-slate-400">
+                                          {t.count ?? 0}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
               <div className="mt-auto px-4 py-2.5 border-t border-slate-200/80 text-[11px] text-slate-400 flex items-center justify-between shrink-0">
                 <span>Folio</span>
@@ -2365,6 +2621,19 @@ export default function App() {
                           Move to Bin
                         </button>
 
+                        {visibleSelectedPapers.some((p) => p.ownerId !== currentUser.id) && (
+                          <button
+                            type="button"
+                            disabled={batchWorking}
+                            onClick={() => void handleBatchDismissShared()}
+                            title="Remove selected shared papers from your library view"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-amber-800 bg-white border border-amber-200 hover:bg-amber-50 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <UserMinus className="w-3.5 h-3.5" />
+                            Remove Shared
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={() => setSelectedPaperIds(new Set())}
@@ -2394,44 +2663,65 @@ export default function App() {
                   ) : papers.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center p-10 text-center max-w-lg mx-auto">
                       <BookOpen className="w-9 h-9 text-slate-300 mb-3" />
-                      <h3 className="font-display text-base font-semibold text-slate-900">
-                        {debouncedQuery || selectedYear || selectedTag
-                          ? 'No matching papers found'
-                          : scope === 'favourites'
-                            ? 'No pinned favourites yet'
-                            : 'Your research library is ready'}
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        {debouncedQuery || selectedYear || selectedTag
-                          ? 'Try clearing your active search query or sidebar filters.'
-                          : scope === 'favourites'
-                            ? 'Use the Pin button on any paper in your library to keep it pinned at the top and listed here.'
-                            : `Drop PDFs into the shared inbox folder (${settings?.inboxDir || './data/inbox'}), upload files directly, or load a sample academic paper to explore renaming, reading, tagging, and citations.`}
-                      </p>
-                      {!debouncedQuery &&
-                        !selectedYear &&
-                        !selectedTag &&
-                        scope !== 'favourites' && (
-                        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
-                          <button
-                            type="button"
-                            onClick={() => setShowUploadModal(true)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-lg cursor-pointer"
-                          >
-                            <Upload className="w-3.5 h-3.5" />
-                            Upload PDF
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleTrySample}
-                            disabled={seedingSample}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                          >
-                            <FilePlus2 className="w-3.5 h-3.5" />
-                            {seedingSample ? 'Ingesting Sample...' : 'Try Sample Academic PDF'}
-                          </button>
-                        </div>
-                      )}
+                      {(() => {
+                        const hasActiveFilters = Boolean(
+                          debouncedQuery ||
+                            selectedYear ||
+                            selectedTag ||
+                            minRatingFilter ||
+                            readStatusFilter !== 'all' ||
+                            needsReviewFilter !== 'all'
+                        );
+                        return (
+                          <>
+                            <h3 className="font-display text-base font-semibold text-slate-900">
+                              {hasActiveFilters
+                                ? 'No matching papers found'
+                                : scope === 'favourites'
+                                  ? 'No pinned favourites yet'
+                                  : 'Your research library is ready'}
+                            </h3>
+                            <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                              {hasActiveFilters
+                                ? 'Try clearing your active search query or sidebar filters.'
+                                : scope === 'favourites'
+                                  ? 'Use the Pin button on any paper in your library to keep it pinned at the top and listed here.'
+                                  : `Drop PDFs into the shared inbox folder (${settings?.inboxDir || './data/inbox'}), upload files directly, or load a sample academic paper to explore renaming, reading, tagging, and citations.`}
+                            </p>
+                            {hasActiveFilters ? (
+                              <button
+                                type="button"
+                                onClick={resetLibraryFilters}
+                                className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-lg cursor-pointer"
+                              >
+                                Reset Active Filters
+                              </button>
+                            ) : (
+                              scope !== 'favourites' && (
+                                <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowUploadModal(true)}
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-lg cursor-pointer"
+                                  >
+                                    <Upload className="w-3.5 h-3.5" />
+                                    Upload PDF
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleTrySample}
+                                    disabled={seedingSample}
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                                  >
+                                    <FilePlus2 className="w-3.5 h-3.5" />
+                                    {seedingSample ? 'Ingesting Sample...' : 'Try Sample Academic PDF'}
+                                  </button>
+                                </div>
+                              )
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   ) : (
                     <div className="divide-y divide-slate-200">
@@ -2600,6 +2890,19 @@ export default function App() {
                                   <Share2 className="w-3.5 h-3.5" />
                                 </span>
                               )}
+                              {paper.ownerId !== currentUser.id && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleDismissSharedPaper(paper);
+                                  }}
+                                  title="Remove shared paper from my library"
+                                  className="p-1 rounded text-slate-400 hover:text-amber-800 hover:bg-amber-50 transition-colors cursor-pointer"
+                                >
+                                  <UserMinus className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                                 <MessageSquare className="w-3.5 h-3.5 text-slate-400" />
                                 {paper.commentCount}
@@ -2683,6 +2986,11 @@ export default function App() {
                         closeReader();
                         void api.getFacets().then(setFacets).catch(() => {});
                       }}
+                      onRemoveSharedPaper={(removedPaper) => {
+                        setPapers((prev) => prev.filter((p) => p.id !== removedPaper.id));
+                        closeReader();
+                        void api.getFacets().then(setFacets).catch(() => {});
+                      }}
                       onCommentsChanged={setSelectedComments}
                       onRatingsUpdated={(summary: PaperRatingSummary, list: PaperRatingEntry[]) => {
                         setSelectedRatings(list);
@@ -2724,6 +3032,12 @@ export default function App() {
         </div>
       )}
 
+      {navView === 'feeds' && (
+        <div className="flex-1 overflow-y-auto bg-white">
+          <RssFeedsView onNotify={notify} />
+        </div>
+      )}
+
       {navView === 'citations' && (
         <div className="flex-1 overflow-y-auto bg-white">
           <CitationStudioView
@@ -2758,6 +3072,28 @@ export default function App() {
       {navView === 'badges' && (
         <div className="flex-1 overflow-y-auto bg-white">
           <BadgesView currentUser={currentUser} onNotify={notify} />
+        </div>
+      )}
+
+      {navView === 'supervisor' &&
+        (currentUser.role === 'supervisor' || currentUser.role === 'admin') && (
+          <div className="flex-1 overflow-y-auto bg-white">
+            <SupervisorView
+              currentUser={currentUser}
+              onOpenPaperById={(id) => void openPaperById(id)}
+              onNotify={notify}
+            />
+          </div>
+        )}
+
+      {navView === 'supervision' && currentUser.role === 'member' && (
+        <div className="flex-1 overflow-y-auto bg-white">
+          <StudentSupervisionView
+            currentUser={currentUser}
+            onOpenPaperById={(id) => void openPaperById(id)}
+            onToggleReadById={handleToggleReadById}
+            onNotify={notify}
+          />
         </div>
       )}
 

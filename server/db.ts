@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import { DB_PATH, INBOX_DIR, LIBRARY_DIR, ensureDirectories } from './config.ts';
+import { decryptSecret, encryptSecret, maskApiKey } from './crypto.ts';
 import type {
   AcademicAvatarId,
   BadgeCategory,
@@ -71,13 +72,15 @@ db.exec(`
     email TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL,
     recovery_code_hash TEXT,
-    role TEXT NOT NULL CHECK(role IN ('admin', 'member')),
+    role TEXT NOT NULL CHECK(role IN ('admin', 'supervisor', 'member')),
     is_active INTEGER NOT NULL DEFAULT 1,
     avatar_id TEXT NOT NULL DEFAULT 'atom',
     default_citation_template_id TEXT NOT NULL DEFAULT 'builtin-apa',
     default_collection TEXT NOT NULL DEFAULT 'all',
     folder_structure TEXT NOT NULL DEFAULT 'flat_author_year_title',
     naming_pattern TEXT NOT NULL DEFAULT 'author_year_title',
+    encrypted_gemini_key TEXT,
+    gemini_key_hint TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
 
@@ -280,7 +283,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     recipient_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-    type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention', 'group_reading_now')),
+    type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention', 'group_reading_now', 'supervisor_milestone')),
     paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
     paper_title TEXT NOT NULL,
     comment_id TEXT REFERENCES comments(id) ON DELETE CASCADE,
@@ -378,6 +381,86 @@ db.exec(`
     earned_at TEXT NOT NULL,
     UNIQUE(user_id, badge_id, award_year)
   );
+
+  CREATE TABLE IF NOT EXISTS paper_dismissals (
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    dismissed_at TEXT NOT NULL,
+    PRIMARY KEY (paper_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS rss_feeds (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    feed_url TEXT NOT NULL,
+    site_url TEXT NOT NULL DEFAULT '',
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    last_fetched_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(user_id, feed_url)
+  );
+
+  CREATE TABLE IF NOT EXISTS rss_entries (
+    id TEXT PRIMARY KEY,
+    feed_id TEXT NOT NULL REFERENCES rss_feeds(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    guid TEXT NOT NULL,
+    title TEXT NOT NULL,
+    link_url TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL,
+    is_bookmarked INTEGER NOT NULL DEFAULT 0,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(feed_id, guid)
+  );
+
+  CREATE TABLE IF NOT EXISTS student_profiles (
+    student_user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    degree TEXT NOT NULL DEFAULT 'Doctorate' CHECK(degree IN ('Honours', 'Masters', 'Doctorate', 'Postdoc')),
+    expected_start_date TEXT NOT NULL DEFAULT '',
+    expected_completion_date TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS supervision_links (
+    student_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    supervisor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    relationship_type TEXT NOT NULL CHECK(relationship_type IN ('primary', 'co_supervisor')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (student_user_id, supervisor_user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS supervisor_paper_assignments (
+    id TEXT PRIMARY KEY,
+    supervisor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    student_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    note TEXT NOT NULL DEFAULT '',
+    assigned_at TEXT NOT NULL,
+    UNIQUE(student_user_id, paper_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS supervisor_milestones (
+    id TEXT PRIMARY KEY,
+    supervisor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    student_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL CHECK(category IN ('chapter', 'meeting', 'reading', 'submission', 'report', 'other')),
+    due_date TEXT NOT NULL,
+    due_time TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    linked_paper_id TEXT REFERENCES papers(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'completed')),
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 function ensureColumn(table: string, column: string, definition: string): void {
@@ -394,6 +477,8 @@ ensureColumn('users', 'default_citation_template_id', "TEXT NOT NULL DEFAULT 'bu
 ensureColumn('users', 'default_collection', "TEXT NOT NULL DEFAULT 'all'");
 ensureColumn('users', 'folder_structure', "TEXT NOT NULL DEFAULT 'flat_author_year_title'");
 ensureColumn('users', 'naming_pattern', "TEXT NOT NULL DEFAULT 'author_year_title'");
+ensureColumn('users', 'encrypted_gemini_key', 'TEXT');
+ensureColumn('users', 'gemini_key_hint', "TEXT NOT NULL DEFAULT ''");
 
 ensureColumn('tags', 'bg_color', "TEXT NOT NULL DEFAULT '#f1f5f9'");
 ensureColumn('tags', 'text_color', "TEXT NOT NULL DEFAULT '#334155'");
@@ -404,6 +489,59 @@ ensureColumn('comments', 'quote_text', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('comments', 'quote_page', 'INTEGER');
 ensureColumn('comments', 'quote_rects_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('paper_ratings', 'created_at', "TEXT NOT NULL DEFAULT ''");
+
+ensureColumn('citation_templates', 'csl_xml', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('citation_templates', 'source_type', "TEXT NOT NULL DEFAULT 'template'");
+ensureColumn('citation_templates', 'zotero_style_id', "TEXT NOT NULL DEFAULT ''");
+
+// Migrate legacy users CHECK constraint so 'supervisor' role is allowed.
+const usersTableDef = db
+  .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+  .get() as { sql?: string } | undefined;
+
+if (usersTableDef?.sql && !usersTableDef.sql.includes("'supervisor'")) {
+  db.pragma('foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE users_migrated (
+          id TEXT PRIMARY KEY,
+          username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          display_name TEXT NOT NULL,
+          email TEXT NOT NULL DEFAULT '',
+          password_hash TEXT NOT NULL,
+          recovery_code_hash TEXT,
+          role TEXT NOT NULL CHECK(role IN ('admin', 'supervisor', 'member')),
+          is_active INTEGER NOT NULL DEFAULT 1,
+          avatar_id TEXT NOT NULL DEFAULT 'atom',
+          default_citation_template_id TEXT NOT NULL DEFAULT 'builtin-apa',
+          default_collection TEXT NOT NULL DEFAULT 'all',
+          folder_structure TEXT NOT NULL DEFAULT 'flat_author_year_title',
+          naming_pattern TEXT NOT NULL DEFAULT 'author_year_title',
+          encrypted_gemini_key TEXT,
+          gemini_key_hint TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        );
+
+        INSERT INTO users_migrated (
+          id, username, display_name, email, password_hash, recovery_code_hash,
+          role, is_active, avatar_id, default_citation_template_id, default_collection,
+          folder_structure, naming_pattern, encrypted_gemini_key, gemini_key_hint, created_at
+        )
+        SELECT
+          id, username, display_name, email, password_hash, recovery_code_hash,
+          role, is_active, avatar_id, default_citation_template_id, default_collection,
+          folder_structure, naming_pattern, encrypted_gemini_key, gemini_key_hint, created_at
+        FROM users;
+
+        DROP TABLE users;
+        ALTER TABLE users_migrated RENAME TO users;
+      `);
+    })();
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
+}
 
 // Migrate legacy global UNIQUE(file_hash) on papers so each user can independently upload PDFs
 // into their own isolated subfolder, and deleted items in Bin do not block re-upload.
@@ -463,12 +601,12 @@ if (papersTableDef?.sql && /file_hash\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(papers
   }
 }
 
-// Migrate legacy notifications CHECK constraint so group_reading_now notifications are allowed.
+// Migrate legacy notifications CHECK constraint so group_reading_now & supervisor_milestone notifications are allowed.
 const notifTableDef = db
   .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notifications'")
   .get() as { sql?: string } | undefined;
 
-if (notifTableDef?.sql && !notifTableDef.sql.includes('group_reading_now')) {
+if (notifTableDef?.sql && !notifTableDef.sql.includes('supervisor_milestone')) {
   db.pragma('foreign_keys = OFF');
   try {
     db.transaction(() => {
@@ -477,7 +615,7 @@ if (notifTableDef?.sql && !notifTableDef.sql.includes('group_reading_now')) {
           id TEXT PRIMARY KEY,
           recipient_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-          type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention', 'group_reading_now')),
+          type TEXT NOT NULL CHECK(type IN ('paper_shared', 'comment_mention', 'group_reading_now', 'supervisor_milestone')),
           paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
           paper_title TEXT NOT NULL,
           comment_id TEXT REFERENCES comments(id) ON DELETE CASCADE,
@@ -525,6 +663,16 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_user_badges_user
   ON user_badges(user_id, award_year);
+
+  CREATE INDEX IF NOT EXISTS idx_rss_entries_user_published
+  ON rss_entries(user_id, published_at DESC);
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_supervision_primary_student
+  ON supervision_links(student_user_id)
+  WHERE relationship_type = 'primary';
+
+  CREATE INDEX IF NOT EXISTS idx_supervisor_milestones_student_due
+  ON supervisor_milestones(student_user_id, due_date, status);
 `);
 
 const defaultSettings: Record<string, string> = {
@@ -542,7 +690,7 @@ for (const [k, v] of Object.entries(defaultSettings)) {
   insertSetting.run(k, v);
 }
 
-const builtInTemplates: Array<Omit<CitationTemplate, 'createdAt'>> = [
+const builtInTemplates: Array<Omit<CitationTemplate, 'createdAt' | 'sourceType'>> = [
   {
     id: 'builtin-apa',
     name: 'APA 7th Edition',
@@ -610,8 +758,8 @@ const builtInTemplates: Array<Omit<CitationTemplate, 'createdAt'>> = [
 
 const insertTemplate = db.prepare(`
   INSERT OR IGNORE INTO citation_templates
-  (id, name, description, format_string, et_al_threshold, author_style, is_built_in, created_by_user_id, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?)
+  (id, name, description, format_string, et_al_threshold, author_style, is_built_in, source_type, created_by_user_id, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, 1, 'builtin', NULL, ?)
 `);
 
 const nowIso = new Date().toISOString();
@@ -626,6 +774,7 @@ for (const tpl of builtInTemplates) {
     nowIso
   );
 }
+db.prepare("UPDATE citation_templates SET source_type = 'builtin' WHERE is_built_in = 1 AND source_type != 'builtin'").run();
 
 // Seed canonical All Members group message board
 db.prepare(
@@ -864,11 +1013,22 @@ export interface RawUserRow {
   default_collection?: string | null;
   folder_structure?: string | null;
   naming_pattern?: string | null;
+  gemini_key_hint?: string | null;
+  has_gemini_key?: number;
   created_at: string;
   paper_count?: number;
 }
 
+export const USER_PUBLIC_SELECT = `
+  id, username, display_name, email, role, is_active,
+  avatar_id, default_citation_template_id, default_collection,
+  folder_structure, naming_pattern, gemini_key_hint,
+  CASE WHEN encrypted_gemini_key IS NOT NULL AND encrypted_gemini_key != '' THEN 1 ELSE 0 END AS has_gemini_key,
+  created_at
+`;
+
 export function mapUserRowToPublic(row: RawUserRow): UserPublic {
+  const hasKey = Boolean(row.has_gemini_key || (row.gemini_key_hint && row.gemini_key_hint.length > 0));
   return {
     id: row.id,
     username: row.username,
@@ -883,7 +1043,34 @@ export function mapUserRowToPublic(row: RawUserRow): UserPublic {
     defaultCollection: row.default_collection || 'all',
     folderStructure: normalizeFolderStructure(row.folder_structure),
     namingPattern: normalizeNamingPattern(row.naming_pattern),
+    geminiConfigured: hasKey,
+    geminiKeyHint: hasKey ? row.gemini_key_hint || '' : '',
   };
+}
+
+export function getUserGeminiApiKey(userId: string): string | null {
+  const row = db
+    .prepare('SELECT encrypted_gemini_key FROM users WHERE id = ?')
+    .get(userId) as { encrypted_gemini_key?: string | null } | undefined;
+  if (!row?.encrypted_gemini_key) return null;
+  const decrypted = decryptSecret(row.encrypted_gemini_key);
+  return decrypted && decrypted.trim() ? decrypted.trim() : null;
+}
+
+export function setUserGeminiApiKey(userId: string, rawApiKey: string): string {
+  const cleaned = rawApiKey.trim();
+  const encrypted = encryptSecret(cleaned);
+  const hint = maskApiKey(cleaned);
+  db.prepare(
+    'UPDATE users SET encrypted_gemini_key = ?, gemini_key_hint = ? WHERE id = ?'
+  ).run(encrypted, hint, userId);
+  return hint;
+}
+
+export function clearUserGeminiApiKey(userId: string): void {
+  db.prepare("UPDATE users SET encrypted_gemini_key = NULL, gemini_key_hint = '' WHERE id = ?").run(
+    userId
+  );
 }
 
 export function getSettings(): LibrarySettings {
@@ -900,7 +1087,7 @@ export function getSettings(): LibrarySettings {
     autoWatchInbox: map.get('autoWatchInbox') !== 'false',
     inboxDir: INBOX_DIR,
     libraryDir: LIBRARY_DIR,
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+    geminiConfigured: false,
   };
 }
 
