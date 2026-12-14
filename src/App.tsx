@@ -319,6 +319,10 @@ export default function App() {
     }
   }, [currentUser]);
 
+  const handleNotificationsChanged = useCallback(() => {
+    void loadNotifications();
+  }, [loadNotifications]);
+
   const loadWorkspaceBasics = useCallback(async () => {
     if (!currentUser) return;
     try {
@@ -3051,7 +3055,7 @@ export default function App() {
           <SupervisorView
             currentUser={currentUser}
             onOpenPaperById={(id) => void openPaperById(id)}
-            onNotificationsChanged={() => void loadNotifications()}
+            onNotificationsChanged={handleNotificationsChanged}
             onNotify={notify}
           />
         )}
@@ -3060,7 +3064,7 @@ export default function App() {
         <StudentSupervisionView
           onOpenPaperById={(id) => void openPaperById(id)}
           onToggleReadById={handleToggleReadById}
-          onNotificationsChanged={() => void loadNotifications()}
+          onNotificationsChanged={handleNotificationsChanged}
           onNotify={notify}
         />
       )}
@@ -3088,7 +3092,7 @@ export default function App() {
             }}
             onSettingsUpdated={setSettings}
             onLibraryChanged={() => void loadPapers()}
-            onNotificationsChanged={() => void loadNotifications()}
+            onNotificationsChanged={handleNotificationsChanged}
             onNotify={notify}
           />
         </div>

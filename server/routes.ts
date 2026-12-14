@@ -6263,20 +6263,8 @@ export function createApiRouter(): Router {
     return /^\d{2}:\d{2}$/.test(trimmed);
   }
 
-  function canManageStudent(actor: UserPublic, studentId: string): boolean {
-    if (actor.role === 'admin') return true;
-    if (actor.role !== 'supervisor') return false;
-    const link = db
-      .prepare(
-        'SELECT 1 AS hit FROM supervision_links WHERE student_user_id = ? AND supervisor_user_id = ?'
-      )
-      .get(studentId, actor.id);
-    if (link) return true;
-    // Allow a supervisor to adopt an unassigned member student
-    const anySupervisor = db
-      .prepare('SELECT 1 AS hit FROM supervision_links WHERE student_user_id = ? LIMIT 1')
-      .get(studentId);
-    return !anySupervisor;
+  function canManageStudent(actor: UserPublic, _studentId: string): boolean {
+    return actor.role === 'admin' || actor.role === 'supervisor';
   }
 
   function getStudentSupervisionLinks(studentId: string): {
@@ -6666,8 +6654,8 @@ export function createApiRouter(): Router {
           ? 'co_supervisor'
           : null;
 
-    // Privacy safeguard: only admins or supervisors on the student's team view activity, assignments, notes, and milestones
-    const canViewDetails = viewer.role === 'admin' || myRelationship !== null;
+    // Supervisors and admins can inspect and manage student supervision details while unshared library papers stay private
+    const canViewDetails = viewer.role === 'admin' || viewer.role === 'supervisor';
 
     return {
       studentId: studentRow.id,

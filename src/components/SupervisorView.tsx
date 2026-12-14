@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -99,7 +99,9 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
   const [activeTab, setActiveTab] = useState<SupervisorSubTab>('overview');
   const [overview, setOverview] = useState<SupervisorOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [teamFilter, setTeamFilter] = useState<'mine' | 'all'>('mine');
+  const [teamFilter, setTeamFilter] = useState<'mine' | 'all'>(
+    currentUser.role === 'admin' ? 'all' : 'mine'
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
 
@@ -220,23 +222,53 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
   } | null>(null);
   const [copiedRecovery, setCopiedRecovery] = useState(false);
 
+  const onNotificationsChangedRef = useRef(onNotificationsChanged);
+  onNotificationsChangedRef.current = onNotificationsChanged;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const initializedFilterRef = useRef(false);
+  const syncedStudentIdRef = useRef<string | null>(null);
+
+  const syncDraftsFromStudent = useCallback((student: SupervisorStudentRecord) => {
+    setDegreeDraft(student.degree);
+    setStartDraft(student.expectedStartDate || '');
+    setCompletionDraft(student.expectedCompletionDate || '');
+    setPrimarySupDraft(student.primarySupervisor?.userId || '');
+    setCoSupDrafts(student.coSupervisors.map((c) => c.userId));
+    setNotesDraft(student.notes || '');
+    setEditingMilestoneId(null);
+    setShowAddMilestone(false);
+    syncedStudentIdRef.current = student.studentId;
+  }, []);
+
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
       const data = await api.getSupervisorOverview();
       setOverview(data);
-      onNotificationsChanged?.();
+      onNotificationsChangedRef.current?.();
+      if (!initializedFilterRef.current) {
+        initializedFilterRef.current = true;
+        if (
+          data.students.length > 0 &&
+          !data.students.some((s) => s.myRelationship !== null)
+        ) {
+          setTeamFilter('all');
+        }
+      }
       setSelectedStudentId((prev) => {
         if (prev && data.students.some((s) => s.studentId === prev)) return prev;
         const firstMine = data.students.find((s) => s.myRelationship !== null);
         return firstMine?.studentId || data.students[0]?.studentId || null;
       });
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load supervisor overview');
+      onNotifyRef.current(
+        err instanceof Error ? err.message : 'Failed to load supervisor overview'
+      );
     } finally {
       setLoading(false);
     }
-  }, [onNotificationsChanged, onNotify]);
+  }, []);
 
   useEffect(() => {
     void loadOverview();
@@ -258,8 +290,10 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
   const manageableStudents = useMemo(() => {
     if (!overview) return [];
-    if (currentUser.role === 'admin') return overview.students;
-    return overview.students.filter((s) => s.myRelationship !== null);
+    if (currentUser.role === 'admin' || currentUser.role === 'supervisor') {
+      return overview.students;
+    }
+    return [];
   }, [overview, currentUser.role]);
 
   useEffect(() => {
@@ -273,27 +307,25 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     return (
       overview.students.find((s) => s.studentId === selectedStudentId) ||
       filteredStudents[0] ||
+      overview.students[0] ||
       null
     );
   }, [overview, selectedStudentId, filteredStudents]);
 
-  // Sync edit fields whenever selected student changes
+  // Sync edit fields only when the selected student ID changes (not on background refreshes)
   useEffect(() => {
-    if (!selectedStudent) return;
-    setDegreeDraft(selectedStudent.degree);
-    setStartDraft(selectedStudent.expectedStartDate || '');
-    setCompletionDraft(selectedStudent.expectedCompletionDate || '');
-    setPrimarySupDraft(selectedStudent.primarySupervisor?.userId || '');
-    setCoSupDrafts(selectedStudent.coSupervisors.map((c) => c.userId));
-    setNotesDraft(selectedStudent.notes || '');
-    setEditingMilestoneId(null);
-    setShowAddMilestone(false);
-  }, [selectedStudent]);
+    if (!selectedStudent) {
+      syncedStudentIdRef.current = null;
+      return;
+    }
+    if (syncedStudentIdRef.current !== selectedStudent.studentId) {
+      syncDraftsFromStudent(selectedStudent);
+    }
+  }, [selectedStudent, syncDraftsFromStudent]);
 
   const canManageSelected = useMemo(() => {
     if (!selectedStudent) return false;
-    if (currentUser.role === 'admin') return true;
-    return selectedStudent.myRelationship !== null;
+    return currentUser.role === 'admin' || currentUser.role === 'supervisor';
   }, [selectedStudent, currentUser.role]);
 
   const availableAssignPapers = useMemo(() => {
@@ -405,7 +437,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     setSavingStudent(true);
     try {
       const cleanedCoSups = coSupDrafts.filter((id) => id && id !== primarySupDraft);
-      await api.updateSupervisorStudent(selectedStudent.studentId, {
+      const updated = await api.updateSupervisorStudent(selectedStudent.studentId, {
         degree: degreeDraft,
         expectedStartDate: startDraft,
         expectedCompletionDate: completionDraft,
@@ -413,6 +445,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
         primarySupervisorId: primarySupDraft || null,
         coSupervisorIds: cleanedCoSups,
       });
+      syncDraftsFromStudent(updated);
       await loadOverview();
       onNotify(`Saved supervision details for ${selectedStudent.displayName}`);
     } catch (err) {
@@ -572,7 +605,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     if (!completeTarget) return;
     setCompletingDegree(true);
     try {
-      await api.completeStudentDegree(completeTarget.studentId, {
+      const res = await api.completeStudentDegree(completeTarget.studentId, {
         completedDate: compDate,
         thesisTitle: compThesisTitle.trim() || undefined,
         outcome: compOutcome.trim() || 'Completed',
@@ -585,6 +618,9 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
       });
       const targetName = completeTarget.displayName;
       const targetDegree = completeTarget.degree;
+      if (selectedStudent?.studentId === res.student.studentId) {
+        syncDraftsFromStudent(res.student);
+      }
       setCompleteTarget(null);
       await loadOverview();
       onNotify(
@@ -604,13 +640,16 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     if (!enrollTarget) return;
     setEnrollingDegree(true);
     try {
-      await api.enrollStudentDegree(enrollTarget.studentId, {
+      const updated = await api.enrollStudentDegree(enrollTarget.studentId, {
         degree: enrollDegree,
         expectedStartDate: enrollStart || undefined,
         expectedCompletionDate: enrollEnd || undefined,
         notes: enrollNotes.trim() || undefined,
       });
       const targetName = enrollTarget.displayName;
+      if (selectedStudent?.studentId === updated.studentId) {
+        syncDraftsFromStudent(updated);
+      }
       setEnrollTarget(null);
       await loadOverview();
       onNotify(`Enrolled ${targetName} in ${enrollDegree}`);
@@ -996,7 +1035,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {filteredStudents.map((s) => {
                     const canManage =
-                      currentUser.role === 'admin' || s.myRelationship !== null;
+                      currentUser.role === 'admin' || currentUser.role === 'supervisor';
                     const pendingCount = s.milestones.filter(
                       (m) => m.status === 'pending'
                     ).length;
@@ -1342,7 +1381,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                   {allDeadlines.map(({ student, milestone: m }) => {
                     const isOverdue = m.status === 'pending' && m.dueDate < todayIso;
                     const canManage =
-                      currentUser.role === 'admin' || student.myRelationship !== null;
+                      currentUser.role === 'admin' || currentUser.role === 'supervisor';
 
                     return (
                       <div
@@ -1715,18 +1754,6 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                     >
                       Enroll Next Degree
                     </button>
-                  </div>
-                )}
-
-                {!canManageSelected && (
-                  <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-900 flex items-center gap-2">
-                    <Lock className="w-4 h-4 shrink-0" />
-                    <span>
-                      You are not currently listed as primary or co-supervisor on{' '}
-                      {selectedStudent.displayName}&apos;s team. Ask an administrator or their
-                      primary supervisor to add you before editing, assigning papers, or setting
-                      deadlines.
-                    </span>
                   </div>
                 )}
 

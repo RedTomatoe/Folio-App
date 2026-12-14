@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -53,18 +53,25 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
   const [togglingMilestoneId, setTogglingMilestoneId] = useState<string | null>(null);
   const [showNotifSettings, setShowNotifSettings] = useState(false);
 
+  const onNotificationsChangedRef = useRef(onNotificationsChanged);
+  onNotificationsChangedRef.current = onNotificationsChanged;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const res = await api.getMySupervision();
       setData(res);
-      onNotificationsChanged?.();
+      onNotificationsChangedRef.current?.();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to load supervision overview');
+      onNotifyRef.current(
+        err instanceof Error ? err.message : 'Failed to load supervision overview'
+      );
     } finally {
       setLoading(false);
     }
-  }, [onNotificationsChanged, onNotify]);
+  }, []);
 
   useEffect(() => {
     void loadData();
