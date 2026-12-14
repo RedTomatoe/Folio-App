@@ -1,5 +1,6 @@
 import type {
   AcademicAvatarId,
+  AcademicDegree,
   AppVersionInfo,
   AuthStatusResponse,
   Author,
@@ -12,6 +13,7 @@ import type {
   BinPaperRecord,
   CitationCollection,
   CitationCollectionItem,
+  CitationSource,
   CitationTemplate,
   DriveFolderItem,
   DrivePdfItem,
@@ -31,8 +33,18 @@ import type {
   PaperVisibility,
   PasswordResetRequestItem,
   PdfHighlight,
+  RssEntry,
+  RssFeed,
   ScholarSearchResult,
   SharePermission,
+  StudentAssignedPaper,
+  StudentReadingActivitySummary,
+  StudentSupervisionOverview,
+  SupervisorMilestone,
+  SupervisorMilestoneCategory,
+  SupervisorMilestoneStatus,
+  SupervisorOverviewResponse,
+  SupervisorStudentRecord,
   TagItem,
   UserBadgesSummary,
   UserDriveSettings,
@@ -40,6 +52,7 @@ import type {
   UserMessage,
   UserPublic,
   UserRole,
+  ZoteroStyleCatalogEntry,
 } from '../types/folio.ts';
 import {
   clearGoogleDriveAccessToken,
@@ -169,6 +182,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ identifier }),
     }),
+  getGeminiKeyStatus: () =>
+    apiRequest<{ geminiConfigured: boolean; geminiKeyHint: string }>('/auth/gemini-key'),
+  saveGeminiKey: (apiKey: string) =>
+    apiRequest<{ geminiConfigured: boolean; geminiKeyHint: string }>('/auth/gemini-key', {
+      method: 'PUT',
+      body: JSON.stringify({ apiKey }),
+    }),
+  deleteGeminiKey: () =>
+    apiRequest<{ geminiConfigured: boolean; geminiKeyHint: string }>('/auth/gemini-key', {
+      method: 'DELETE',
+    }),
 
   getUserDirectory: () => apiRequest<UserPublic[]>('/users/directory'),
   getUsers: () => apiRequest<UserPublic[]>('/users'),
@@ -218,6 +242,9 @@ export const api = {
     year?: number | null;
     tag?: string;
     folder?: string;
+    readStatus?: 'all' | 'read' | 'unread';
+    needsReview?: 'all' | 'true' | 'false';
+    minRating?: '' | '5' | '4' | '3' | 'unrated';
     sort?: string;
   }) => {
     const qs = new URLSearchParams();
@@ -226,6 +253,9 @@ export const api = {
     if (params.year) qs.set('year', String(params.year));
     if (params.tag) qs.set('tag', params.tag);
     if (params.folder) qs.set('folder', params.folder);
+    if (params.readStatus && params.readStatus !== 'all') qs.set('readStatus', params.readStatus);
+    if (params.needsReview && params.needsReview !== 'all') qs.set('needsReview', params.needsReview);
+    if (params.minRating) qs.set('minRating', params.minRating);
     if (params.sort) qs.set('sort', params.sort);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return apiRequest<PaperRecord[]>(`/papers${suffix}`);
@@ -347,6 +377,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ visibility, shares }),
     }),
+  dismissSharedPaper: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/papers/${encodeURIComponent(id)}/shares/self`, {
+      method: 'DELETE',
+    }),
+  batchDismissSharedPapers: (paperIds: string[]) =>
+    apiRequest<{ dismissedCount: number; skippedOwnedCount: number }>('/papers/batch/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ paperIds }),
+    }),
 
   getHighlights: (paperId: string) =>
     apiRequest<PdfHighlight[]>(`/papers/${encodeURIComponent(paperId)}/highlights`),
@@ -462,6 +501,28 @@ export const api = {
   deleteCitationTemplate: (id: string) =>
     apiRequest<{ ok: boolean }>(`/citations/templates/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  searchZoteroStyles: (q: string) => {
+    const qs = new URLSearchParams();
+    if (q.trim()) qs.set('q', q.trim());
+    return apiRequest<{ styles: ZoteroStyleCatalogEntry[] }>(
+      `/citations/zotero/search${qs.toString() ? `?${qs.toString()}` : ''}`
+    );
+  },
+  importZoteroCslStyle: (styleId: string) =>
+    apiRequest<{ duplicate: boolean; template: CitationTemplate }>('/citations/csl/import-zotero', {
+      method: 'POST',
+      body: JSON.stringify({ styleId }),
+    }),
+  uploadCslStyle: (data: { name?: string; description?: string; cslXml: string }) =>
+    apiRequest<CitationTemplate>('/citations/csl/upload', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  formatCitations: (templateId: string, items: CitationSource[]) =>
+    apiRequest<{ formatted: string[] }>('/citations/format', {
+      method: 'POST',
+      body: JSON.stringify({ templateId, items }),
     }),
 
   getSettings: () => apiRequest<LibrarySettings>('/settings'),
@@ -791,4 +852,130 @@ export const api = {
     apiRequest<{ ok: boolean; usersUpdated: number }>('/admin/badges/recalculate', {
       method: 'POST',
     }),
+
+  getRssFeeds: () => apiRequest<RssFeed[]>('/rss/feeds'),
+  addRssFeed: (data: { feedUrl: string; title?: string }) =>
+    apiRequest<{ feed: RssFeed; addedEntries: number }>('/rss/feeds', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateRssFeed: (id: string, data: { title?: string; isEnabled?: boolean }) =>
+    apiRequest<RssFeed>(`/rss/feeds/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteRssFeed: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/rss/feeds/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  refreshRssFeeds: (feedId?: string) =>
+    apiRequest<{ refreshedCount: number; newEntriesCount: number; feeds: RssFeed[] }>(
+      '/rss/refresh',
+      {
+        method: 'POST',
+        body: JSON.stringify(feedId ? { feedId } : {}),
+      }
+    ),
+  getRssEntries: (params?: { feedId?: string; filter?: 'all' | 'unread' | 'bookmarked'; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.feedId) qs.set('feedId', params.feedId);
+    if (params?.filter && params.filter !== 'all') qs.set('filter', params.filter);
+    if (params?.q) qs.set('q', params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<RssEntry[]>(`/rss/entries${suffix}`);
+  },
+  updateRssEntry: (id: string, data: { isBookmarked?: boolean; isRead?: boolean }) =>
+    apiRequest<RssEntry>(`/rss/entries/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  getSupervisorOverview: () => apiRequest<SupervisorOverviewResponse>('/supervisor/overview'),
+  createSupervisorStudent: (data: {
+    username: string;
+    displayName: string;
+    email?: string;
+    password: string;
+    degree?: AcademicDegree;
+    expectedStartDate?: string;
+    expectedCompletionDate?: string;
+    notes?: string;
+    primarySupervisorId?: string | null;
+    coSupervisorIds?: string[];
+  }) =>
+    apiRequest<{ student: SupervisorStudentRecord; recoveryKey: string }>('/supervisor/students', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateSupervisorStudent: (
+    studentId: string,
+    data: {
+      degree?: AcademicDegree;
+      expectedStartDate?: string;
+      expectedCompletionDate?: string;
+      notes?: string;
+      primarySupervisorId?: string | null;
+      coSupervisorIds?: string[];
+    }
+  ) =>
+    apiRequest<SupervisorStudentRecord>(`/supervisor/students/${encodeURIComponent(studentId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  assignPaperToStudent: (studentId: string, data: { paperId: string; note?: string }) =>
+    apiRequest<{
+      assignedPapers: StudentAssignedPaper[];
+      readingActivity: StudentReadingActivitySummary;
+    }>(`/supervisor/students/${encodeURIComponent(studentId)}/assignments`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  unassignPaperFromStudent: (studentId: string, paperId: string) =>
+    apiRequest<{
+      ok: boolean;
+      assignedPapers: StudentAssignedPaper[];
+      readingActivity: StudentReadingActivitySummary;
+    }>(
+      `/supervisor/students/${encodeURIComponent(studentId)}/assignments/${encodeURIComponent(paperId)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+  createSupervisorMilestone: (data: {
+    studentUserId: string;
+    title: string;
+    category: SupervisorMilestoneCategory;
+    dueDate: string;
+    dueTime?: string;
+    notes?: string;
+    linkedPaperId?: string | null;
+  }) =>
+    apiRequest<{ milestone: SupervisorMilestone }>('/supervisor/milestones', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateSupervisorMilestone: (
+    id: string,
+    data: {
+      title?: string;
+      category?: SupervisorMilestoneCategory;
+      dueDate?: string;
+      dueTime?: string;
+      notes?: string;
+      linkedPaperId?: string | null;
+      status?: SupervisorMilestoneStatus;
+    }
+  ) =>
+    apiRequest<{ milestone: SupervisorMilestone }>(
+      `/supervisor/milestones/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }
+    ),
+  deleteSupervisorMilestone: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/supervisor/milestones/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getMySupervision: () => apiRequest<StudentSupervisionOverview>('/supervision/me'),
 };

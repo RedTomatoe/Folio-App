@@ -327,15 +327,16 @@ async function lookupCrossrefByQuery(titleQuery: string): Promise<Partial<Extrac
 
 export async function extractWithGemini(
   pdfText: string,
-  originalFilename: string
+  originalFilename: string,
+  apiKey?: string | null
 ): Promise<Partial<ExtractedMetadata>> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured on the server');
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) {
+    throw new Error('Personal Gemini API key is not configured in Settings');
   }
 
   const ai = new GoogleGenAI({
-    apiKey,
+    apiKey: cleanKey,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -420,8 +421,13 @@ export async function extractMetadataFromPdf(
   filePath: string,
   originalFilename: string,
   settings: LibrarySettings,
-  forceMode?: 'primary' | 'gemini'
+  options?: {
+    forceMode?: 'primary' | 'gemini';
+    geminiApiKey?: string | null;
+  }
 ): Promise<ExtractedMetadata> {
+  const forceMode = options?.forceMode;
+  const geminiApiKey = (options?.geminiApiKey || '').trim();
   let pageCount: number | null = null;
   let infoTitle = '';
   let infoAuthor = '';
@@ -485,13 +491,17 @@ export async function extractMetadataFromPdf(
 
   const missingCoreFields = !title || title === 'Untitled Document' || authors.length === 0 || !year;
 
-  // Optional Gemini AI fallback (or explicit AI re-extraction)
+  // Optional Gemini AI fallback (or explicit AI re-extraction) using the user's personal API key
   if (
-    settings.geminiConfigured &&
+    geminiApiKey &&
     (forceMode === 'gemini' || (settings.enableGeminiFallback && missingCoreFields && text.trim().length > 40))
   ) {
     try {
-      const aiData = await extractWithGemini(text || originalFilename, originalFilename);
+      const aiData = await extractWithGemini(
+        text || originalFilename,
+        originalFilename,
+        geminiApiKey
+      );
       if (aiData.title) title = aiData.title;
       if (aiData.authors && aiData.authors.length > 0) authors = aiData.authors;
       if (aiData.year) year = aiData.year;
@@ -502,7 +512,10 @@ export async function extractMetadataFromPdf(
       if (aiData.doi) doi = aiData.doi;
       if (aiData.abstract) abstract = aiData.abstract;
       extractionSource = 'gemini';
-    } catch {
+    } catch (err) {
+      if (forceMode === 'gemini') {
+        throw err;
+      }
       // Keep local/Crossref result when optional AI extraction fails
     }
   }

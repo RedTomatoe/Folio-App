@@ -3,7 +3,13 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { INBOX_DIR, LIBRARY_DIR, resolveInside } from './config.ts';
-import { db, getSettings, getUserOrganizationSettings, logIngest } from './db.ts';
+import {
+  db,
+  getSettings,
+  getUserGeminiApiKey,
+  getUserOrganizationSettings,
+  logIngest,
+} from './db.ts';
 import { getFirstAdminId } from './auth.ts';
 import { extractMetadataFromPdf } from './metadata.ts';
 import {
@@ -90,7 +96,10 @@ export async function ingestPdfFile(
 
     const userSettings = getUserOrganizationSettings(ownerId);
     const ownerFolder = getOwnerUsername(ownerId);
-    const extracted = await extractMetadataFromPdf(sourceAbsPath, originalFilename, userSettings);
+    const ownerGeminiKey = getUserGeminiApiKey(ownerId);
+    const extracted = await extractMetadataFromPdf(sourceAbsPath, originalFilename, userSettings, {
+      geminiApiKey: ownerGeminiKey,
+    });
     const structuredRelPath = placeFileInLibrary(
       sourceAbsPath,
       extracted,

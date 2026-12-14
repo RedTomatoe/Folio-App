@@ -28,7 +28,9 @@ import {
   buildCiteKey,
   downloadTextFile,
   findExportTemplate,
+  formatCitationsResolved,
   formatPaperCitation,
+  isCslTemplate,
 } from '../lib/citationFormatter.ts';
 import {
   GoogleSignInButton,
@@ -80,6 +82,7 @@ interface PaperInspectorProps {
   onCommentsChanged: (comments: PaperComment[]) => void;
   onRatingsUpdated: (summary: PaperRatingSummary, ratings: PaperRatingEntry[]) => void;
   onCollectionsChanged: () => void;
+  onRemoveSharedPaper?: (paperId: string) => Promise<void> | void;
   onOpenSettings?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -109,6 +112,7 @@ export function PaperInspector({
   onCommentsChanged,
   onRatingsUpdated,
   onCollectionsChanged,
+  onRemoveSharedPaper,
   onOpenSettings,
   onNotify,
 }: PaperInspectorProps) {
@@ -170,12 +174,14 @@ export function PaperInspector({
   const [selectedShareUserId, setSelectedShareUserId] = useState('');
   const [selectedSharePerm, setSelectedSharePerm] = useState<SharePermission>('read');
   const [savingShares, setSavingShares] = useState(false);
+  const [removingShared, setRemovingShared] = useState(false);
 
   // Citation state
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
     defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
   const [etAlOverride, setEtAlOverride] = useState<number>(3);
+  const [cslCitation, setCslCitation] = useState<string | null>(null);
   const [copiedCite, setCopiedCite] = useState(false);
 
   // Delete confirmation & Citation collection modal state
@@ -249,10 +255,32 @@ export function PaperInspector({
     [templates, selectedTemplateId]
   );
 
+  const isCslSelected = isCslTemplate(activeTemplate);
+
+  useEffect(() => {
+    if (!activeTemplate || !isCslSelected) {
+      setCslCitation(null);
+      return;
+    }
+    let cancelled = false;
+    setCslCitation('Formatting citation...');
+    void formatCitationsResolved([paper], activeTemplate)
+      .then((res) => {
+        if (!cancelled) setCslCitation(res[0] || paper.title);
+      })
+      .catch(() => {
+        if (!cancelled) setCslCitation(paper.title);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paper, activeTemplate, isCslSelected]);
+
   const formattedCitation = useMemo(() => {
     if (!activeTemplate) return '';
+    if (isCslSelected) return cslCitation || '';
     return formatPaperCitation(paper, activeTemplate, etAlOverride);
-  }, [paper, activeTemplate, etAlOverride]);
+  }, [paper, activeTemplate, etAlOverride, isCslSelected, cslCitation]);
 
   const mentionSuggestions = useMemo(() => {
     if (mentionQuery === null) return [];
@@ -735,7 +763,7 @@ export function PaperInspector({
                   />
                   Re-extract (Local + Crossref)
                 </button>
-                {settings?.geminiConfigured && (
+                {currentUser.geminiConfigured ? (
                   <button
                     type="button"
                     onClick={() => handleReextract('gemini')}
@@ -745,7 +773,16 @@ export function PaperInspector({
                     <Sparkles className="w-3.5 h-3.5" />
                     {reextracting === 'gemini' ? 'Extracting...' : 'AI Extract'}
                   </button>
-                )}
+                ) : onOpenSettings ? (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-slate-400" />
+                    Add Gemini key in Settings for AI Extract
+                  </button>
+                ) : null}
               </div>
             )}
 
@@ -1755,12 +1792,43 @@ export function PaperInspector({
                   </p>
                 )}
             </div>
+
+            {!isOwner && onRemoveSharedPaper && (
+              <div className="pt-4 border-t border-slate-200">
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Remove from My Library
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                      Dismiss this shared paper from your library view without affecting @
+                      {paper.ownerUsername}&rsquo;s file. It stays hidden unless explicitly re-shared
+                      or assigned later.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={removingShared}
+                    onClick={() => {
+                      setRemovingShared(true);
+                      void Promise.resolve(onRemoveSharedPaper(paper.id)).finally(() =>
+                        setRemovingShared(false)
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-50 rounded-md shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    {removingShared ? 'Removing...' : 'Remove from My Library'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'cite' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className={`grid grid-cols-1 ${isCslSelected ? '' : 'sm:grid-cols-2'} gap-3`}>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Citation Format / Template
@@ -1772,25 +1840,32 @@ export function PaperInspector({
                 >
                   {templates.map((t) => (
                     <option key={t.id} value={t.id}>
-                      {t.name} {t.isBuiltIn ? '' : '(Custom)'}
+                      {t.name}{' '}
+                      {t.isBuiltIn
+                        ? ''
+                        : t.sourceType === 'zotero' || t.sourceType === 'upload'
+                          ? '(CSL)'
+                          : '(Custom)'}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Max Authors Before &ldquo;et al.&rdquo;
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={etAlOverride}
-                  onChange={(e) => setEtAlOverride(Math.max(1, Number(e.target.value) || 1))}
-                  className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
-                />
-              </div>
+              {!isCslSelected && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Max Authors Before &ldquo;et al.&rdquo;
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={etAlOverride}
+                    onChange={(e) => setEtAlOverride(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                  />
+                </div>
+              )}
             </div>
 
             {activeTemplate?.description && (

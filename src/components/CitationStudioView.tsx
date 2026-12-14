@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   Bookmark,
   Check,
   Copy,
   Download,
   ExternalLink,
+  FileCode2,
   FolderPlus,
+  Globe,
   Plus,
+  Search,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import { copyTextToClipboard } from '../lib/clipboard.ts';
@@ -16,13 +21,17 @@ import {
   findExportTemplate,
   formatAuthorsSummary,
   formatCitationListPlainText,
+  formatCitationListResolved,
+  formatCitationsResolved,
   formatPaperCitation,
+  isCslTemplate,
 } from '../lib/citationFormatter.ts';
 import type {
   AuthorCitationStyle,
   CitationCollection,
   CitationTemplate,
   PaperRecord,
+  ZoteroStyleCatalogEntry,
 } from '../types/folio.ts';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
@@ -34,6 +43,7 @@ interface CitationStudioViewProps {
   citationCollections: CitationCollection[];
   onCollectionsChanged: () => void;
   onTemplatesChanged: () => void;
+  onOpenLinkedPaper?: (paperId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -72,6 +82,7 @@ export function CitationStudioView({
   citationCollections,
   onCollectionsChanged,
   onTemplatesChanged,
+  onOpenLinkedPaper,
   onNotify,
 }: CitationStudioViewProps) {
   const [subView, setSubView] = useState<'collections' | 'templates'>(
@@ -92,6 +103,18 @@ export function CitationStudioView({
     defaultTemplateId || templates[0]?.id || 'builtin-apa'
   );
   const [previewPaperId, setPreviewPaperId] = useState<string>(papers[0]?.id || '');
+  const [cslPreviews, setCslPreviews] = useState<Record<string, string>>({});
+
+  // Style builder / importer tab in Templates sub-view
+  const [styleBuilderTab, setStyleBuilderTab] = useState<'zotero' | 'upload' | 'custom'>('zotero');
+  const [zoteroQuery, setZoteroQuery] = useState('apa');
+  const [zoteroResults, setZoteroResults] = useState<ZoteroStyleCatalogEntry[]>([]);
+  const [searchingZotero, setSearchingZotero] = useState(false);
+  const [importingStyleId, setImportingStyleId] = useState<string | null>(null);
+  const [uploadName, setUploadName] = useState('');
+  const [uploadDesc, setUploadDesc] = useState('');
+  const [uploadCslXml, setUploadCslXml] = useState('');
+  const [uploadingCsl, setUploadingCsl] = useState(false);
 
   useEffect(() => {
     if (defaultTemplateId && templates.some((t) => t.id === defaultTemplateId)) {
@@ -106,6 +129,7 @@ export function CitationStudioView({
 
   // Template creator/editor
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingIsCsl, setEditingIsCsl] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [formatString, setFormatString] = useState(
@@ -115,6 +139,7 @@ export function CitationStudioView({
   const [authorStyle, setAuthorStyle] = useState<AuthorCitationStyle>('apa');
   const [saving, setSaving] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyingBusy, setCopyingBusy] = useState(false);
   const [pendingDeleteCollection, setPendingDeleteCollection] =
     useState<CitationCollection | null>(null);
   const [deletingCollection, setDeletingCollection] = useState(false);
@@ -123,6 +148,35 @@ export function CitationStudioView({
     () => papers.find((p) => p.id === previewPaperId) || papers[0] || null,
     [papers, previewPaperId]
   );
+
+  useEffect(() => {
+    if (!previewPaper || subView !== 'templates') return;
+    const cslTpls = templates.filter((t) => isCslTemplate(t));
+    if (cslTpls.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      cslTpls.map(async (t) => {
+        try {
+          const [formatted] = await formatCitationsResolved([previewPaper], t);
+          return [t.id, formatted || previewPaper.title] as const;
+        } catch {
+          return [t.id, 'CSL preview unavailable'] as const;
+        }
+      })
+    ).then((entries) => {
+      if (cancelled) return;
+      setCslPreviews((prev) => {
+        const next = { ...prev };
+        for (const [id, text] of entries) {
+          next[`${id}:${previewPaper.id}`] = text;
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewPaper, templates, subView]);
 
   const activeCollection = useMemo(
     () =>
@@ -175,11 +229,13 @@ export function CitationStudioView({
     etAlThreshold,
     authorStyle,
     isBuiltIn: false,
+    sourceType: 'template',
     createdAt: '',
   };
 
   function startNewTemplate() {
     setEditingId(null);
+    setEditingIsCsl(false);
     setName('');
     setDescription('');
     setFormatString('{authors} ({year}). "{title}." {venue}, {volume}({issue}), {pages}. {url}');
@@ -188,12 +244,81 @@ export function CitationStudioView({
   }
 
   function startEditTemplate(t: CitationTemplate) {
+    setStyleBuilderTab('custom');
     setEditingId(t.id);
+    setEditingIsCsl(isCslTemplate(t));
     setName(t.name);
     setDescription(t.description);
     setFormatString(t.formatString);
     setEtAlThreshold(t.etAlThreshold);
     setAuthorStyle(t.authorStyle);
+  }
+
+  async function handleSearchZotero(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    setSearchingZotero(true);
+    try {
+      const res = await api.searchZoteroStyles(zoteroQuery);
+      setZoteroResults(res.styles || []);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to search Zotero styles');
+    } finally {
+      setSearchingZotero(false);
+    }
+  }
+
+  async function handleImportZoteroStyle(entry: ZoteroStyleCatalogEntry) {
+    setImportingStyleId(entry.id);
+    try {
+      const res = await api.importZoteroCslStyle(entry.id);
+      onTemplatesChanged();
+      setSelectedTemplateId(res.template.id);
+      onNotify(
+        res.duplicate
+          ? `"${res.template.name}" is already in your citation styles`
+          : `Imported "${res.template.name}" from Zotero`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to import Zotero CSL style');
+    } finally {
+      setImportingStyleId(null);
+    }
+  }
+
+  async function handleCslFilePicked(file: File | null) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setUploadCslXml(text);
+      if (!uploadName.trim()) {
+        setUploadName(file.name.replace(/\.(csl|xml)$/i, ''));
+      }
+    } catch {
+      onNotify('Could not read the selected .csl file');
+    }
+  }
+
+  async function handleUploadCsl(e: React.FormEvent) {
+    e.preventDefault();
+    if (!uploadCslXml.trim()) return;
+    setUploadingCsl(true);
+    try {
+      const created = await api.uploadCslStyle({
+        name: uploadName.trim() || undefined,
+        description: uploadDesc.trim() || undefined,
+        cslXml: uploadCslXml,
+      });
+      setUploadName('');
+      setUploadDesc('');
+      setUploadCslXml('');
+      setSelectedTemplateId(created.id);
+      onTemplatesChanged();
+      onNotify(`Imported CSL style "${created.name}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not import CSL file');
+    } finally {
+      setUploadingCsl(false);
+    }
   }
 
   async function handleCreateCollection(e: React.FormEvent) {
@@ -239,25 +364,54 @@ export function CitationStudioView({
     try {
       await api.deleteCitationCollectionItem(collectionId, itemId);
       onCollectionsChanged();
-      onNotify('Removed citation from collection');
+      onNotify('Removed item from collection');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not remove citation');
+      onNotify(err instanceof Error ? err.message : 'Could not remove item');
+    }
+  }
+
+  async function handleCopySingleCollectionItem(itemId: string) {
+    if (!activeCollection || !collectionTemplate) return;
+    const item = activeCollection.items.find((i) => i.id === itemId);
+    if (!item) return;
+    setCopyingBusy(true);
+    try {
+      const [formatted] = await formatCitationsResolved([item], collectionTemplate);
+      const ok = await copyTextToClipboard(formatted || item.title);
+      if (!ok) {
+        onNotify('Could not copy citation to clipboard');
+        return;
+      }
+      setCopiedId(item.id);
+      setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1500);
+      onNotify(`Copied citation (${collectionTemplate.name})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not format citation');
+    } finally {
+      setCopyingBusy(false);
     }
   }
 
   async function handleCiteAllCollection() {
     if (!collectionTemplate || exportCollectionItems.length === 0) return;
-    const text = formatCitationListPlainText(exportCollectionItems, collectionTemplate);
-    const ok = await copyTextToClipboard(text);
-    if (!ok) {
-      onNotify('Could not copy citations to clipboard');
-      return;
+    setCopyingBusy(true);
+    try {
+      const text = await formatCitationListResolved(exportCollectionItems, collectionTemplate);
+      const ok = await copyTextToClipboard(text);
+      if (!ok) {
+        onNotify('Could not copy citations to clipboard');
+        return;
+      }
+      setCopiedId('collection-all');
+      setTimeout(() => setCopiedId(null), 1800);
+      onNotify(
+        `Copied ${exportCollectionItems.length} ${exportCollectionItems.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not format citations');
+    } finally {
+      setCopyingBusy(false);
     }
-    setCopiedId('collection-all');
-    setTimeout(() => setCopiedId(null), 1800);
-    onNotify(
-      `Copied ${exportCollectionItems.length} ${exportCollectionItems.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
-    );
   }
 
   function handleExportCollection(ext: 'bib' | 'ris') {
@@ -271,7 +425,7 @@ export function CitationStudioView({
 
   async function handleSaveTemplate(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || !formatString.trim()) return;
+    if (!name.trim() || (!editingIsCsl && !formatString.trim())) return;
     setSaving(true);
     try {
       if (editingId) {
@@ -282,7 +436,7 @@ export function CitationStudioView({
           etAlThreshold,
           authorStyle,
         });
-        onNotify('Updated custom citation template');
+        onNotify('Updated citation style');
       } else {
         const created = await api.createCitationTemplate({
           name,
@@ -309,8 +463,11 @@ export function CitationStudioView({
       if (selectedTemplateId === id && templates[0]) {
         setSelectedTemplateId(templates[0].id);
       }
+      if (editingId === id) {
+        startNewTemplate();
+      }
       onTemplatesChanged();
-      onNotify('Deleted custom template');
+      onNotify('Deleted citation style');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not delete template');
     }
@@ -318,17 +475,24 @@ export function CitationStudioView({
 
   async function handleCiteAllLibrary() {
     if (!collectionTemplate || targetLibraryPapers.length === 0) return;
-    const text = formatCitationListPlainText(targetLibraryPapers, collectionTemplate);
-    const ok = await copyTextToClipboard(text);
-    if (!ok) {
-      onNotify('Could not copy citations to clipboard');
-      return;
+    setCopyingBusy(true);
+    try {
+      const text = await formatCitationListResolved(targetLibraryPapers, collectionTemplate);
+      const ok = await copyTextToClipboard(text);
+      if (!ok) {
+        onNotify('Could not copy citations to clipboard');
+        return;
+      }
+      setCopiedId('library-all');
+      setTimeout(() => setCopiedId(null), 1800);
+      onNotify(
+        `Copied ${targetLibraryPapers.length} ${targetLibraryPapers.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not format citations');
+    } finally {
+      setCopyingBusy(false);
     }
-    setCopiedId('library-all');
-    setTimeout(() => setCopiedId(null), 1800);
-    onNotify(
-      `Copied ${targetLibraryPapers.length} ${targetLibraryPapers.length === 1 ? 'citation' : 'citations'} (${collectionTemplate.name})`
-    );
   }
 
   function handleBatchExport(ext: 'bib' | 'ris') {
@@ -380,7 +544,7 @@ export function CitationStudioView({
 
           <button
             type="button"
-            disabled={targetLibraryPapers.length === 0}
+            disabled={targetLibraryPapers.length === 0 || copyingBusy}
             onClick={() => void handleCiteAllLibrary()}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -564,7 +728,7 @@ export function CitationStudioView({
                     </select>
                     <button
                       type="button"
-                      disabled={exportCollectionItems.length === 0}
+                      disabled={exportCollectionItems.length === 0 || copyingBusy}
                       onClick={() => void handleCiteAllCollection()}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -602,103 +766,120 @@ export function CitationStudioView({
 
                 {activeCollection.items.length === 0 ? (
                   <div className="p-10 text-center text-xs text-slate-500">
-                    This collection has no saved citations yet. Use &ldquo;Add to Collection&rdquo;
-                    on any result in the Scholar tab.
+                    This collection has no saved items yet. Add papers from your library or results
+                    from Scholar Search.
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-200">
                     {activeCollection.items.map((item) => {
-                      const formatted = collectionTemplate
-                        ? formatPaperCitation(item, collectionTemplate)
-                        : item.title;
                       const safeUrl = toSafeHttpUrl(item.landingUrl);
                       const isChecked = selectedItemIds.has(item.id);
                       return (
-                        <div key={item.id} className={`p-4 space-y-2 ${isChecked ? 'bg-blue-50/40' : ''}`}>
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-start gap-2.5 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={isChecked}
-                                aria-label={`Select ${item.title}`}
-                                onChange={() => toggleCollectionItem(item.id)}
-                                className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
-                              />
-                              <div className="min-w-0">
-                                <div className="text-sm font-semibold text-slate-900 leading-snug">
-                                  {item.title}
-                                </div>
-                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
-                                  <span>{formatAuthorsSummary(item.authors)}</span>
-                                  {item.year && (
-                                    <>
-                                      <span className="text-slate-300" aria-hidden="true">
-                                        ·
-                                      </span>
-                                      <span className="font-mono tabular-nums">{item.year}</span>
-                                    </>
-                                  )}
-                                  {item.venue && (
-                                    <>
-                                      <span className="text-slate-300" aria-hidden="true">
-                                        ·
-                                      </span>
-                                      <span>{item.venue}</span>
-                                    </>
-                                  )}
-                                </div>
+                        <div
+                          key={item.id}
+                          onClick={() => {
+                            if (item.paperId && onOpenLinkedPaper) {
+                              onOpenLinkedPaper(item.paperId);
+                            } else {
+                              toggleCollectionItem(item.id);
+                            }
+                          }}
+                          className={`px-5 py-3.5 transition-colors flex items-start justify-between gap-4 cursor-pointer ${
+                            isChecked ? 'bg-blue-50/40 hover:bg-blue-50/70' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-start gap-3 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              aria-label={`Select ${item.title}`}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={() => toggleCollectionItem(item.id)}
+                              className="mt-1 rounded border-slate-300 text-blue-900 focus:ring-blue-900 cursor-pointer shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-semibold text-slate-900 truncate">
+                                {item.title}
                               </div>
-                            </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                              {safeUrl && (
-                                <a
-                                  href={safeUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title="Open publisher link"
-                                  className="p-1.5 text-slate-500 hover:text-blue-900 hover:bg-slate-100 rounded"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                </a>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void copyTextToClipboard(formatted).then((ok) => {
-                                    if (ok) {
-                                      setCopiedId(item.id);
-                                      setTimeout(() => setCopiedId(null), 1500);
-                                    } else {
-                                      onNotify('Could not copy citation to clipboard');
-                                    }
-                                  });
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                              >
-                                {copiedId === item.id ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
+                              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-600">
+                                <span>{formatAuthorsSummary(item.authors)}</span>
+                                <span className="text-slate-300" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="font-mono tabular-nums text-slate-700">
+                                  {item.year || 'n.d.'}
+                                </span>
+                                {item.venue && (
+                                  <>
+                                    <span className="text-slate-300" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="truncate max-w-md">{item.venue}</span>
+                                  </>
                                 )}
-                                Copy
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleRemoveCollectionItem(activeCollection.id, item.id)
-                                }
-                                title="Remove from collection"
-                                className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                                {item.doi && (
+                                  <>
+                                    <span className="text-slate-300" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="font-mono text-slate-500">
+                                      DOI: {item.doi}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
                             </div>
                           </div>
 
-                          <pre className="p-3 bg-slate-50 border border-slate-200 rounded text-xs font-mono text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
-                            {formatted}
-                          </pre>
+                          <div
+                            className="flex items-center gap-2 shrink-0 pt-0.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {item.paperId && onOpenLinkedPaper && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenLinkedPaper(item.paperId!)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                <BookOpen className="w-3.5 h-3.5" />
+                                Open PDF
+                              </button>
+                            )}
+                            {safeUrl && (
+                              <a
+                                href={safeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Open publisher link"
+                                className="p-1.5 text-slate-500 hover:text-blue-900 hover:bg-slate-100 rounded"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              disabled={copyingBusy}
+                              onClick={() => void handleCopySingleCollectionItem(item.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              {copiedId === item.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedId === item.id ? 'Copied' : 'Copy Cite'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleRemoveCollectionItem(activeCollection.id, item.id)
+                              }
+                              title="Remove from collection"
+                              className="p-1.5 text-slate-400 hover:text-red-700 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -715,7 +896,7 @@ export function CitationStudioView({
           {/* Left: Style Library + Live Bibliography Preview */}
           <div className="lg:col-span-7 space-y-6">
             <div className="flex items-center justify-between gap-4">
-              <h2 className="text-sm font-semibold text-slate-900">Available Templates</h2>
+              <h2 className="text-sm font-semibold text-slate-900">Your Citation Styles</h2>
               {papers.length > 0 && (
                 <select
                   value={previewPaper?.id || ''}
@@ -733,20 +914,31 @@ export function CitationStudioView({
 
             <div className="border border-slate-200 rounded-lg divide-y divide-slate-200 bg-white">
               {templates.map((t) => {
+                const cslStyle = isCslTemplate(t);
                 const previewText = previewPaper
-                  ? formatPaperCitation(previewPaper, t)
-                  : t.formatString;
+                  ? cslStyle
+                    ? cslPreviews[`${t.id}:${previewPaper.id}`] || 'Formatting CSL preview...'
+                    : formatPaperCitation(previewPaper, t)
+                  : cslStyle
+                    ? 'Citation Style Language (.csl) processor active'
+                    : t.formatString;
+                const badgeLabel = t.isBuiltIn
+                  ? 'Built-in'
+                  : t.sourceType === 'zotero'
+                    ? 'Zotero CSL'
+                    : t.sourceType === 'upload'
+                      ? 'Uploaded CSL'
+                      : `Custom · et al. > ${t.etAlThreshold}`;
+
                 return (
                   <div key={t.id} className="p-4 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <div>
                         <span className="text-sm font-semibold text-slate-900">{t.name}</span>
-                        <span className="text-xs text-slate-400 ml-2">
-                          {t.isBuiltIn ? 'Built-in' : 'Custom'} · et al. &gt; {t.etAlThreshold}
-                        </span>
+                        <span className="text-xs text-slate-400 ml-2">{badgeLabel}</span>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 shrink-0">
                         {previewPaper && (
                           <button
                             type="button"
@@ -777,13 +969,13 @@ export function CitationStudioView({
                               onClick={() => startEditTemplate(t)}
                               className="text-xs font-medium text-blue-900 hover:underline cursor-pointer"
                             >
-                              Edit
+                              {cslStyle ? 'Rename' : 'Edit'}
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteTemplate(t.id)}
+                              onClick={() => void handleDeleteTemplate(t.id)}
                               className="text-slate-400 hover:text-red-700 cursor-pointer"
-                              title="Delete template"
+                              title="Delete style"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -803,131 +995,337 @@ export function CitationStudioView({
             </div>
           </div>
 
-          {/* Right: Custom Template Builder */}
+          {/* Right: Zotero CSL Search / Upload .csl / Custom Template Builder */}
           <div className="lg:col-span-5">
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-6 space-y-5 sticky top-6">
-              <div className="flex items-center justify-between">
-                <h2 className="font-display text-base font-semibold text-slate-900">
-                  {editingId ? 'Edit Custom Template' : 'New Citation Template'}
-                </h2>
-                {editingId && (
-                  <button
-                    type="button"
-                    onClick={startNewTemplate}
-                    className="text-xs text-blue-900 hover:underline cursor-pointer"
-                  >
-                    Cancel edit
-                  </button>
-                )}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4 sticky top-6">
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => setStyleBuilderTab('zotero')}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    styleBuilderTab === 'zotero'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  Zotero Repo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStyleBuilderTab('upload')}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    styleBuilderTab === 'upload'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload .csl
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStyleBuilderTab('custom')}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md transition-colors cursor-pointer ${
+                    styleBuilderTab === 'custom'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FileCode2 className="w-3.5 h-3.5" />
+                  Pattern
+                </button>
               </div>
 
-              <form onSubmit={handleSaveTemplate} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Template Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g. Lab Seminar Reading List"
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Description (optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    placeholder="Short note on when to use this template"
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
+              {styleBuilderTab === 'zotero' && (
+                <div className="space-y-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Author Formatting
-                    </label>
-                    <select
-                      value={authorStyle}
-                      onChange={(e) => setAuthorStyle(e.target.value as AuthorCitationStyle)}
-                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Search Zotero Style Repository
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Import official journal and discipline Citation Style Language (.csl) styles
+                      into your personal styles.
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleSearchZotero} className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="search"
+                        value={zoteroQuery}
+                        onChange={(e) => setZoteroQuery(e.target.value)}
+                        placeholder="Search e.g. Nature, Elsevier, APA, IEEE..."
+                        className="w-full pl-8 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={searchingZotero}
+                      className="px-3.5 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-md cursor-pointer shrink-0"
                     >
-                      <option value="apa">APA (Last, F. M.)</option>
-                      <option value="mla">MLA (Last, First)</option>
-                      <option value="ieee">IEEE (F. M. Last)</option>
-                      <option value="harvard">Harvard (Last, FM)</option>
-                    </select>
+                      {searchingZotero ? 'Searching...' : 'Search'}
+                    </button>
+                  </form>
+
+                  <div className="border border-slate-200 rounded-lg bg-white divide-y divide-slate-200 max-h-96 overflow-y-auto">
+                    {zoteroResults.length === 0 ? (
+                      <div className="p-5 text-center text-xs text-slate-500">
+                        {searchingZotero
+                          ? 'Querying Zotero CSL repository...'
+                          : 'Enter a journal, publisher, or style name and click Search.'}
+                      </div>
+                    ) : (
+                      zoteroResults.map((entry) => {
+                        const alreadyImported = templates.some(
+                          (t) =>
+                            t.zoteroStyleId &&
+                            t.zoteroStyleId.toLowerCase() === entry.id.toLowerCase()
+                        );
+                        return (
+                          <div
+                            key={entry.id}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-900 truncate">
+                                {entry.title}
+                              </div>
+                              <div className="text-[11px] font-mono text-slate-400 truncate">
+                                {entry.id}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={alreadyImported || importingStyleId === entry.id}
+                              onClick={() => void handleImportZoteroStyle(entry)}
+                              className="px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 rounded cursor-pointer shrink-0"
+                            >
+                              {alreadyImported
+                                ? 'Imported'
+                                : importingStyleId === entry.id
+                                  ? 'Importing...'
+                                  : 'Import'}
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {styleBuilderTab === 'upload' && (
+                <form onSubmit={handleUploadCsl} className="space-y-4">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Upload Local .csl Stylesheet
+                    </h2>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Load any standard CSL 1.0 XML file from your computer for personal formatting.
+                    </p>
                   </div>
 
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      et al. Threshold
+                      Select .csl / .xml File
                     </label>
                     <input
-                      type="number"
-                      min={1}
-                      max={50}
-                      value={etAlThreshold}
-                      onChange={(e) => setEtAlThreshold(Math.max(1, Number(e.target.value) || 1))}
-                      className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900"
+                      type="file"
+                      accept=".csl,.xml,text/xml,application/xml"
+                      onChange={(e) => void handleCslFilePicked(e.target.files?.[0] || null)}
+                      className="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-white file:text-blue-900 file:border file:border-slate-300 hover:file:bg-slate-100 cursor-pointer"
                     />
                   </div>
-                </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Format Pattern (click token to insert)
-                  </label>
-                  <div className="flex flex-wrap gap-1.5 mb-2">
-                    {TEMPLATE_TOKENS.map((tok) => (
-                      <button
-                        key={tok}
-                        type="button"
-                        onClick={() => setFormatString((prev) => `${prev}${tok}`)}
-                        className="px-2 py-1 text-xs font-mono bg-white border border-slate-200 hover:border-blue-900 rounded text-slate-700 cursor-pointer"
-                      >
-                        {tok}
-                      </button>
-                    ))}
-                  </div>
-                  <textarea
-                    rows={4}
-                    required
-                    value={formatString}
-                    onChange={(e) => setFormatString(e.target.value)}
-                    className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
-                  />
-                </div>
-
-                {previewPaper && (
                   <div>
-                    <p className="text-xs font-medium text-slate-700 mb-1">Live Preview</p>
-                    <div className="p-3 bg-white border border-slate-200 rounded-md text-xs text-slate-800 leading-relaxed">
-                      {formatPaperCitation(previewPaper, draftTemplate)}
-                    </div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Style Name (optional — defaults to CSL title)
+                    </label>
+                    <input
+                      type="text"
+                      value={uploadName}
+                      onChange={(e) => setUploadName(e.target.value)}
+                      placeholder="e.g. Journal of Neuroscience"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                    />
                   </div>
-                )}
 
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-4 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  {saving
-                    ? 'Saving...'
-                    : editingId
-                      ? 'Save Template Changes'
-                      : 'Save Custom Template'}
-                </button>
-              </form>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Description (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={uploadDesc}
+                      onChange={(e) => setUploadDesc(e.target.value)}
+                      placeholder="Short note on when to use this CSL file"
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      CSL XML Content
+                    </label>
+                    <textarea
+                      rows={6}
+                      required
+                      value={uploadCslXml}
+                      onChange={(e) => setUploadCslXml(e.target.value)}
+                      placeholder='Paste <style xmlns="http://purl.org/net/xbiblio/csl" ...> XML or pick a .csl file above'
+                      className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={uploadingCsl || !uploadCslXml.trim()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-4 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {uploadingCsl ? 'Importing CSL...' : 'Import .csl Style'}
+                  </button>
+                </form>
+              )}
+
+              {styleBuilderTab === 'custom' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      {editingId
+                        ? editingIsCsl
+                          ? 'Rename CSL Style'
+                          : 'Edit Custom Template'
+                        : 'New Custom Pattern'}
+                    </h2>
+                    {editingId && (
+                      <button
+                        type="button"
+                        onClick={startNewTemplate}
+                        className="text-xs text-blue-900 hover:underline cursor-pointer"
+                      >
+                        Cancel edit
+                      </button>
+                    )}
+                  </div>
+
+                  <form onSubmit={handleSaveTemplate} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Style Name
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="e.g. Lab Seminar Reading List"
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Description (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                        placeholder="Short note on when to use this template"
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
+
+                    {!editingIsCsl && (
+                      <>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 mb-1">
+                              Author Formatting
+                            </label>
+                            <select
+                              value={authorStyle}
+                              onChange={(e) => setAuthorStyle(e.target.value as AuthorCitationStyle)}
+                              className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                            >
+                              <option value="apa">APA (Last, F. M.)</option>
+                              <option value="mla">MLA (Last, First)</option>
+                              <option value="ieee">IEEE (F. M. Last)</option>
+                              <option value="harvard">Harvard (Last, FM)</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 mb-1">
+                              et al. Threshold
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={50}
+                              value={etAlThreshold}
+                              onChange={(e) =>
+                                setEtAlThreshold(Math.max(1, Number(e.target.value) || 1))
+                              }
+                              className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                            Format Pattern (click token to insert)
+                          </label>
+                          <div className="flex flex-wrap gap-1.5 mb-2">
+                            {TEMPLATE_TOKENS.map((tok) => (
+                              <button
+                                key={tok}
+                                type="button"
+                                onClick={() => setFormatString((prev) => `${prev}${tok}`)}
+                                className="px-2 py-1 text-xs font-mono bg-white border border-slate-200 hover:border-blue-900 rounded text-slate-700 cursor-pointer"
+                              >
+                                {tok}
+                              </button>
+                            ))}
+                          </div>
+                          <textarea
+                            rows={4}
+                            required
+                            value={formatString}
+                            onChange={(e) => setFormatString(e.target.value)}
+                            className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+                          />
+                        </div>
+
+                        {previewPaper && (
+                          <div>
+                            <p className="text-xs font-medium text-slate-700 mb-1">Live Preview</p>
+                            <div className="p-3 bg-white border border-slate-200 rounded-md text-xs text-slate-800 leading-relaxed">
+                              {formatPaperCitation(previewPaper, draftTemplate)}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={saving}
+                      className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-4 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      {saving
+                        ? 'Saving...'
+                        : editingId
+                          ? 'Save Style Changes'
+                          : 'Save Custom Template'}
+                    </button>
+                  </form>
+                </div>
+              )}
             </div>
           </div>
         </div>

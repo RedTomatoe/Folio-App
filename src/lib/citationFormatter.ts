@@ -1,3 +1,4 @@
+import { api } from './api.ts';
 import type {
   Author,
   AuthorCitationStyle,
@@ -223,6 +224,7 @@ const FALLBACK_BIBTEX_TEMPLATE: CitationTemplate = {
   etAlThreshold: 50,
   authorStyle: 'bibtex',
   isBuiltIn: true,
+  sourceType: 'builtin',
   createdAt: '',
 };
 
@@ -235,6 +237,7 @@ const FALLBACK_RIS_TEMPLATE: CitationTemplate = {
   etAlThreshold: 50,
   authorStyle: 'ris',
   isBuiltIn: true,
+  sourceType: 'builtin',
   createdAt: '',
 };
 
@@ -254,11 +257,35 @@ export function findExportTemplate(
   );
 }
 
+export function isCslTemplate(template: CitationTemplate | null | undefined): boolean {
+  return Boolean(template && (template.sourceType === 'zotero' || template.sourceType === 'upload'));
+}
+
 export function formatCitationListPlainText(
   sources: CitationSource[],
   template: CitationTemplate
 ): string {
   return sources.map((s) => formatPaperCitation(s, template)).join('\n\n');
+}
+
+export async function formatCitationsResolved(
+  sources: CitationSource[],
+  template: CitationTemplate
+): Promise<string[]> {
+  if (sources.length === 0) return [];
+  if (isCslTemplate(template)) {
+    const res = await api.formatCitations(template.id, sources);
+    return res.formatted;
+  }
+  return sources.map((s) => formatPaperCitation(s, template));
+}
+
+export async function formatCitationListResolved(
+  sources: CitationSource[],
+  template: CitationTemplate
+): Promise<string> {
+  const items = await formatCitationsResolved(sources, template);
+  return items.join('\n\n');
 }
 
 export function downloadTextFile(filename: string, content: string): void {

@@ -10,10 +10,11 @@ export function createOrBatchNotification(params: {
   actorUserId: string;
   actorUsername: string;
   type: NotificationType;
-  paperId: string;
+  paperId: string | null;
   paperTitle: string;
   commentId?: string | null;
   groupName?: string;
+  milestoneSummary?: string;
 }): void {
   const {
     recipientUserId,
@@ -24,6 +25,7 @@ export function createOrBatchNotification(params: {
     paperTitle,
     commentId = null,
     groupName,
+    milestoneSummary,
   } = params;
 
   if (!recipientUserId || recipientUserId === actorUserId) return;
@@ -34,39 +36,45 @@ export function createOrBatchNotification(params: {
 
   // Check if there is already an unread notification from the same actor and type within the batching window,
   // or if the user already has >= 3 unread notifications of this type (to prevent flooding).
-  const existingFromActor = db
-    .prepare(
-      `SELECT id, paper_id, paper_title, batch_count
-       FROM notifications
-       WHERE recipient_user_id = ? AND actor_user_id = ? AND type = ? AND is_read = 0 AND updated_at >= ?
-       ORDER BY updated_at DESC
-       LIMIT 1`
-    )
-    .get(recipientUserId, actorUserId, type, cutoffIso) as
-    | { id: string; paper_id: string | null; paper_title: string; batch_count: number }
-    | undefined;
+  // Supervisor milestones are stored individually so every date/deadline remains visible.
+  const existingFromActor =
+    type === 'supervisor_milestone'
+      ? undefined
+      : (db
+          .prepare(
+            `SELECT id, paper_id, paper_title, batch_count
+             FROM notifications
+             WHERE recipient_user_id = ? AND actor_user_id = ? AND type = ? AND is_read = 0 AND updated_at >= ?
+             ORDER BY updated_at DESC
+             LIMIT 1`
+          )
+          .get(recipientUserId, actorUserId, type, cutoffIso) as
+          | { id: string; paper_id: string | null; paper_title: string; batch_count: number }
+          | undefined);
 
   const existingAnyUnread =
-    existingFromActor ??
-    (() => {
-      const unreadCount = db
-        .prepare(
-          'SELECT COUNT(*) AS c FROM notifications WHERE recipient_user_id = ? AND type = ? AND is_read = 0'
-        )
-        .get(recipientUserId, type) as { c: number };
-      if (unreadCount.c < 3) return undefined;
-      return db
-        .prepare(
-          `SELECT id, paper_id, paper_title, batch_count
-           FROM notifications
-           WHERE recipient_user_id = ? AND type = ? AND is_read = 0
-           ORDER BY updated_at DESC
-           LIMIT 1`
-        )
-        .get(recipientUserId, type) as
-        | { id: string; paper_id: string | null; paper_title: string; batch_count: number }
-        | undefined;
-    })();
+    type === 'supervisor_milestone'
+      ? undefined
+      : existingFromActor ??
+        (() => {
+          const unreadCount = db
+            .prepare(
+              'SELECT COUNT(*) AS c FROM notifications WHERE recipient_user_id = ? AND type = ? AND is_read = 0'
+            )
+            .get(recipientUserId, type) as { c: number };
+          if (unreadCount.c < 3) return undefined;
+          return db
+            .prepare(
+              `SELECT id, paper_id, paper_title, batch_count
+               FROM notifications
+               WHERE recipient_user_id = ? AND type = ? AND is_read = 0
+               ORDER BY updated_at DESC
+               LIMIT 1`
+            )
+            .get(recipientUserId, type) as
+            | { id: string; paper_id: string | null; paper_title: string; batch_count: number }
+            | undefined;
+        })();
 
   const shortTitle =
     paperTitle.length > 64 ? `${paperTitle.slice(0, 61).trim()}...` : paperTitle;
@@ -102,7 +110,9 @@ export function createOrBatchNotification(params: {
       ? `@${actorUsername} shared "${shortTitle}" with you`
       : type === 'group_reading_now'
         ? `@${actorUsername} set Reading Now${groupName ? ` in ${groupName}` : ''}: "${shortTitle}"`
-        : `@${actorUsername} mentioned you in a comment on "${shortTitle}"`;
+        : type === 'supervisor_milestone'
+          ? milestoneSummary || `@${actorUsername} scheduled "${shortTitle}"`
+          : `@${actorUsername} mentioned you in a comment on "${shortTitle}"`;
 
   db.prepare(
     `INSERT INTO notifications (
