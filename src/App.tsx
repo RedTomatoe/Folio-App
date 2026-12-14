@@ -2995,7 +2995,11 @@ export default function App() {
             templates={templates}
             defaultTemplateId={currentUser.defaultCitationTemplateId}
             citationCollections={citationCollections}
+            libraryProxyUrl={currentUser.libraryProxyUrl}
             onCollectionsChanged={() => void reloadCitationCollections()}
+            onPaperImported={() => void loadPapers()}
+            onOpenPaperById={(id) => void openPaperById(id)}
+            onOpenSettings={() => setNavView('settings')}
             onOpenManualUpload={() => setShowUploadModal(true)}
             onNotify={notify}
           />
@@ -3047,6 +3051,7 @@ export default function App() {
           <SupervisorView
             currentUser={currentUser}
             onOpenPaperById={(id) => void openPaperById(id)}
+            onNotificationsChanged={() => void loadNotifications()}
             onNotify={notify}
           />
         )}
@@ -3055,6 +3060,7 @@ export default function App() {
         <StudentSupervisionView
           onOpenPaperById={(id) => void openPaperById(id)}
           onToggleReadById={handleToggleReadById}
+          onNotificationsChanged={() => void loadNotifications()}
           onNotify={notify}
         />
       )}
@@ -3082,6 +3088,7 @@ export default function App() {
             }}
             onSettingsUpdated={setSettings}
             onLibraryChanged={() => void loadPapers()}
+            onNotificationsChanged={() => void loadNotifications()}
             onNotify={notify}
           />
         </div>

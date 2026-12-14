@@ -34,6 +34,7 @@ import {
   APP_VERSION,
 } from '../generated/appVersion.ts';
 import { ACADEMIC_AVATAR_OPTIONS, AcademicAvatar } from './AcademicAvatar.tsx';
+import { DeadlineNotificationSettingsPanel } from './SupervisionShared.tsx';
 import type {
   AcademicAvatarId,
   AppVersionInfo,
@@ -44,6 +45,7 @@ import type {
   IngestLogEntry,
   LibrarySettings,
   NamingPattern,
+  NotificationPreferences,
   PaperVisibility,
   UserDriveSettings,
   UserPublic,
@@ -57,6 +59,7 @@ interface SettingsViewProps {
   onUserUpdated: (user: UserPublic) => void;
   onSettingsUpdated: (s: LibrarySettings) => void;
   onLibraryChanged: () => void;
+  onNotificationsChanged?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -68,6 +71,7 @@ export function SettingsView({
   onUserUpdated,
   onSettingsUpdated,
   onLibraryChanged,
+  onNotificationsChanged,
   onNotify,
 }: SettingsViewProps) {
   // My Profile & Preferences state
@@ -90,7 +94,9 @@ export function SettingsView({
     currentUser.namingPattern || 'author_year_title'
   );
   const [reorganizeMyExisting, setReorganizeMyExisting] = useState(true);
+  const [libraryProxyUrl, setLibraryProxyUrl] = useState(currentUser.libraryProxyUrl || '');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences | null>(null);
 
   // Per-User Google Drive state
   const driveAuth = useGoogleDriveAuth();
@@ -160,6 +166,7 @@ export function SettingsView({
     setDefaultCollection(currentUser.defaultCollection || 'all');
     setMyFolderStructure(currentUser.folderStructure || 'flat_author_year_title');
     setMyNamingPattern(currentUser.namingPattern || 'author_year_title');
+    setLibraryProxyUrl(currentUser.libraryProxyUrl || '');
   }, [currentUser]);
 
   useEffect(() => {
@@ -196,7 +203,19 @@ export function SettingsView({
     void loadLogs();
     void loadDriveSettings();
     void api.getVersion().then(setVersionInfo).catch(() => {});
+    void api.getNotificationPreferences().then(setNotifPrefs).catch(() => {});
   }, []);
+
+  async function handleSaveNotificationPreferences(patch: Partial<NotificationPreferences>) {
+    try {
+      const updated = await api.updateNotificationPreferences(patch);
+      setNotifPrefs(updated);
+      onNotificationsChanged?.();
+      onNotify('Saved deadline notification preferences');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not save notification preferences');
+    }
+  }
 
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -212,6 +231,7 @@ export function SettingsView({
         folderStructure: myFolderStructure,
         namingPattern: myNamingPattern,
         reorganizeExisting: reorganizeMyExisting,
+        libraryProxyUrl: libraryProxyUrl.trim(),
       });
       onUserUpdated(updated);
       if (updated.movedCount && updated.movedCount > 0) {
@@ -709,6 +729,41 @@ export function SettingsView({
           </label>
         </div>
 
+        {/* Institutional Library Proxy URL (Optional for Scholar Access) */}
+        <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              htmlFor="library-proxy-url"
+              className="text-xs font-semibold text-slate-900"
+            >
+              Institutional Library Proxy URL (Optional — for Scholar Access)
+            </label>
+            {libraryProxyUrl.trim() && (
+              <button
+                type="button"
+                onClick={() => setLibraryProxyUrl('')}
+                className="text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <input
+            id="library-proxy-url"
+            type="url"
+            value={libraryProxyUrl}
+            onChange={(e) => setLibraryProxyUrl(e.target.value)}
+            placeholder="https://login.ru.ac.za/login?url="
+            className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+          />
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            If your university uses EZproxy (e.g. Rhodes University{' '}
+            <code className="font-mono text-slate-700">https://login.ru.ac.za/login?url=</code>),
+            paste the prefix here to add a one-click &ldquo;Library Access&rdquo; link on Scholar search results.
+            Leave blank if you use campus Wi-Fi, university VPN, or publisher &ldquo;Sign in via institution&rdquo; SSO directly.
+          </p>
+        </div>
+
         <div className="flex justify-end">
           <button
             type="submit"
@@ -720,6 +775,14 @@ export function SettingsView({
           </button>
         </div>
       </form>
+
+      {notifPrefs && (
+        <DeadlineNotificationSettingsPanel
+          preferences={notifPrefs}
+          isSupervisor={currentUser.role === 'supervisor' || currentUser.role === 'admin'}
+          onSave={handleSaveNotificationPreferences}
+        />
+      )}
 
       {/* Personal Gemini API Key (Per-User Encrypted) */}
       <form

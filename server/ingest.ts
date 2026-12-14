@@ -18,7 +18,7 @@ import {
   placeFileInLibrary,
   sanitizeUserSubfolder,
 } from './organizer.ts';
-import type { PaperVisibility } from '../src/types/folio.ts';
+import type { Author, PaperVisibility } from '../src/types/folio.ts';
 
 let watcher: FSWatcher | null = null;
 let fallbackPollTimer: NodeJS.Timeout | null = null;
@@ -38,6 +38,18 @@ function getOwnerUsername(ownerId: string): string {
   return row ? sanitizeUserSubfolder(row.username) : 'user';
 }
 
+export interface ScholarMetadataOverride {
+  title?: string;
+  authors?: Author[];
+  year?: number | null;
+  venue?: string;
+  volume?: string;
+  issue?: string;
+  pages?: string;
+  doi?: string;
+  abstract?: string;
+}
+
 export interface IngestResult {
   status: 'ingested' | 'duplicate' | 'error';
   paperId?: string;
@@ -51,7 +63,8 @@ export async function ingestPdfFile(
   originalFilename: string,
   ownerId: string,
   visibility: PaperVisibility = 'private',
-  removeSourceIfDuplicate = true
+  removeSourceIfDuplicate = true,
+  metadataOverride?: ScholarMetadataOverride
 ): Promise<IngestResult> {
   if (processingPaths.has(sourceAbsPath)) {
     return { status: 'error', message: 'File is currently being processed' };
@@ -100,6 +113,40 @@ export async function ingestPdfFile(
     const extracted = await extractMetadataFromPdf(sourceAbsPath, originalFilename, userSettings, {
       geminiApiKey: ownerGeminiKey,
     });
+
+    if (metadataOverride) {
+      if (metadataOverride.title && metadataOverride.title.trim()) {
+        extracted.title = metadataOverride.title.trim().slice(0, 300);
+      }
+      if (Array.isArray(metadataOverride.authors) && metadataOverride.authors.length > 0) {
+        extracted.authors = metadataOverride.authors;
+      }
+      if (typeof metadataOverride.year === 'number' && metadataOverride.year > 1800) {
+        extracted.year = metadataOverride.year;
+      }
+      if (metadataOverride.venue && metadataOverride.venue.trim()) {
+        extracted.venue = metadataOverride.venue.trim().slice(0, 200);
+      }
+      if (metadataOverride.volume && metadataOverride.volume.trim()) {
+        extracted.volume = metadataOverride.volume.trim().slice(0, 50);
+      }
+      if (metadataOverride.issue && metadataOverride.issue.trim()) {
+        extracted.issue = metadataOverride.issue.trim().slice(0, 50);
+      }
+      if (metadataOverride.pages && metadataOverride.pages.trim()) {
+        extracted.pages = metadataOverride.pages.trim().slice(0, 50);
+      }
+      if (metadataOverride.doi && metadataOverride.doi.trim()) {
+        extracted.doi = metadataOverride.doi.trim().slice(0, 200);
+      }
+      if (metadataOverride.abstract && metadataOverride.abstract.trim()) {
+        extracted.abstract = metadataOverride.abstract.trim().slice(0, 2500);
+      }
+      if (extracted.title && extracted.authors.length > 0) {
+        extracted.needsReview = false;
+      }
+    }
+
     const structuredRelPath = placeFileInLibrary(
       sourceAbsPath,
       extracted,

@@ -69,10 +69,17 @@ import {
   renameOwnerLibraryFiles,
   reorganizeLibraryOnDisk,
   scanInboxNow,
+  type ScholarMetadataOverride,
   writeSampleAcademicPdfToInbox,
 } from './ingest.ts';
 import { extractMetadataFromPdf } from './metadata.ts';
-import { createOrBatchNotification, getNotificationsForUser } from './notifications.ts';
+import {
+  createOrBatchNotification,
+  getNotificationsForUser,
+  getUserNotificationPreferences,
+  syncDueMilestoneRemindersForUser,
+  updateUserNotificationPreferences,
+} from './notifications.ts';
 import { cleanupEmptyParentDirs, placeFileInLibrary } from './organizer.ts';
 import { searchScholarlyPapers } from './scholar.ts';
 import type {
@@ -91,6 +98,7 @@ import type {
   CitationTemplate,
   CitationTemplateSourceType,
   CommentMention,
+  DegreeStatus,
   FolderStructure,
   GroupBoard,
   GroupMemberSummary,
@@ -99,6 +107,7 @@ import type {
   HighlightColor,
   HighlightRect,
   NamingPattern,
+  NotificationPreferences,
   PaperComment,
   PaperDriveLink,
   PaperRatingEntry,
@@ -114,6 +123,8 @@ import type {
   StudentAssignedPaper,
   StudentReadingActivitySummary,
   StudentSupervisionOverview,
+  SupervisionRecord,
+  SupervisionRecordMember,
   SupervisionRelationship,
   SupervisorAssignablePaper,
   SupervisorBrief,
@@ -841,6 +852,7 @@ export function createApiRouter(): Router {
       defaultCollection,
       folderStructure,
       namingPattern,
+      libraryProxyUrl,
       reorganizeExisting,
     } = req.body as {
       username?: string;
@@ -851,6 +863,7 @@ export function createApiRouter(): Router {
       defaultCollection?: string;
       folderStructure?: FolderStructure;
       namingPattern?: NamingPattern;
+      libraryProxyUrl?: string;
       reorganizeExisting?: boolean;
     };
 
@@ -928,11 +941,37 @@ export function createApiRouter(): Router {
         ? normalizeNamingPattern(namingPattern)
         : user.namingPattern;
 
+    let nextLibraryProxyUrl = user.libraryProxyUrl || '';
+    if (libraryProxyUrl !== undefined) {
+      const trimmedProxy = typeof libraryProxyUrl === 'string' ? libraryProxyUrl.trim() : '';
+      if (!trimmedProxy) {
+        nextLibraryProxyUrl = '';
+      } else {
+        try {
+          const parsedProxy = new URL(trimmedProxy);
+          if (
+            (parsedProxy.protocol !== 'http:' && parsedProxy.protocol !== 'https:') ||
+            parsedProxy.username ||
+            parsedProxy.password
+          ) {
+            res.status(400).json({
+              error: 'Library proxy URL must be a valid http:// or https:// address without embedded credentials',
+            });
+            return;
+          }
+          nextLibraryProxyUrl = parsedProxy.toString();
+        } catch {
+          res.status(400).json({ error: 'Enter a valid http:// or https:// library proxy URL' });
+          return;
+        }
+      }
+    }
+
     db.prepare(
       `UPDATE users
        SET username = ?, display_name = ?, email = ?, avatar_id = ?,
            default_citation_template_id = ?, default_collection = ?,
-           folder_structure = ?, naming_pattern = ?
+           folder_structure = ?, naming_pattern = ?, library_proxy_url = ?
        WHERE id = ?`
     ).run(
       nextUsername,
@@ -943,6 +982,7 @@ export function createApiRouter(): Router {
       nextDefaultCollection,
       nextFolderStructure,
       nextNamingPattern,
+      nextLibraryProxyUrl,
       user.id
     );
 
@@ -3776,6 +3816,17 @@ export function createApiRouter(): Router {
     res.json(getNotificationsForUser(req.user!.id));
   });
 
+  router.get('/notifications/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json(getUserNotificationPreferences(req.user!.id));
+  });
+
+  router.patch('/notifications/preferences', requireAuth, (req: AuthenticatedRequest, res) => {
+    const body = req.body as Partial<NotificationPreferences>;
+    const updated = updateUserNotificationPreferences(req.user!.id, body);
+    syncDueMilestoneRemindersForUser(req.user!.id);
+    res.json(updated);
+  });
+
   router.post('/notifications/read', requireAuth, (req: AuthenticatedRequest, res) => {
     const { ids, all } = req.body as { ids?: string[]; all?: boolean };
     if (all) {
@@ -4244,7 +4295,155 @@ export function createApiRouter(): Router {
     }
   );
 
-  // ---------------- SCHOLAR PAPER SEARCH ----------------
+  // ---------------- SCHOLAR PAPER SEARCH & DIRECT IMPORT ----------------
+  const MAX_SCHOLAR_PDF_BYTES = 50 * 1024 * 1024;
+
+  function parseScholarMetadataOverride(raw: unknown): ScholarMetadataOverride | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const obj = raw as Record<string, unknown>;
+    let authors: Author[] | undefined;
+    if (Array.isArray(obj.authors)) {
+      authors = obj.authors
+        .map((item): Author | null => {
+          if (item && typeof item === 'object') {
+            const a = item as { first?: unknown; last?: unknown };
+            const first = typeof a.first === 'string' ? a.first.trim() : '';
+            const last = typeof a.last === 'string' ? a.last.trim() : '';
+            return last || first ? { first, last } : null;
+          }
+          if (typeof item === 'string') {
+            const clean = item.replace(/\s+/g, ' ').trim();
+            if (!clean) return null;
+            if (clean.includes(',')) {
+              const [last, first] = clean.split(',').map((s) => s.trim());
+              return last ? { first: first || '', last } : null;
+            }
+            const parts = clean.split(' ').filter(Boolean);
+            if (parts.length === 1) return { first: '', last: parts[0] };
+            return { first: parts.slice(0, -1).join(' '), last: parts[parts.length - 1] };
+          }
+          return null;
+        })
+        .filter((a): a is Author => Boolean(a));
+    }
+    const yearNum =
+      typeof obj.year === 'number' && Number.isFinite(obj.year) ? Math.round(obj.year) : null;
+    return {
+      title: typeof obj.title === 'string' ? obj.title : undefined,
+      authors,
+      year: yearNum,
+      venue: typeof obj.venue === 'string' ? obj.venue : undefined,
+      volume: typeof obj.volume === 'string' ? obj.volume : undefined,
+      issue: typeof obj.issue === 'string' ? obj.issue : undefined,
+      pages: typeof obj.pages === 'string' ? obj.pages : undefined,
+      doi: typeof obj.doi === 'string' ? obj.doi : undefined,
+      abstract: typeof obj.abstract === 'string' ? obj.abstract : undefined,
+    };
+  }
+
+  function hasPdfMagicHeader(buf: Buffer): boolean {
+    if (buf.length < 5) return false;
+    const headerSlice = buf.subarray(0, Math.min(1024, buf.length)).toString('latin1');
+    return headerSlice.includes('%PDF-');
+  }
+
+  async function downloadVerifiedPublicPdf(rawUrl: string): Promise<Buffer> {
+    let currentUrl = (await assertSafePublicUrl(rawUrl)).toString();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18000);
+
+    try {
+      let resp: Response | null = null;
+      for (let hop = 0; hop <= 5; hop++) {
+        resp = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/pdf,application/octet-stream;q=0.9,*/*;q=0.5',
+            'User-Agent': 'FolioAcademicLibrary/1.0 (ScholarDirectImport)',
+          },
+        });
+
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          if (!location) {
+            throw new Error(`Redirect response (${resp.status}) did not include a target location`);
+          }
+          const resolvedNext = new URL(location, currentUrl).toString();
+          currentUrl = (await assertSafePublicUrl(resolvedNext)).toString();
+          continue;
+        }
+        break;
+      }
+
+      if (!resp || !resp.ok) {
+        const status = resp?.status || 502;
+        if (status === 401 || status === 403) {
+          throw new Error(
+            'Publisher blocked automated download (institutional access or browser verification required). Open via Library Access / Publisher Site and drop the PDF onto this card.'
+          );
+        }
+        throw new Error(`Download failed (HTTP ${status})`);
+      }
+
+      const contentLength = Number(resp.headers.get('content-length') || 0);
+      if (contentLength > MAX_SCHOLAR_PDF_BYTES) {
+        throw new Error('PDF file exceeds the 50 MB size limit');
+      }
+
+      const reader = resp.body?.getReader();
+      if (!reader) {
+        const arr = Buffer.from(await resp.arrayBuffer());
+        if (arr.length > MAX_SCHOLAR_PDF_BYTES) {
+          throw new Error('PDF file exceeds the 50 MB size limit');
+        }
+        if (!hasPdfMagicHeader(arr)) {
+          throw new Error(
+            'Publisher returned a login or web page instead of a PDF. Open via Library Access / Publisher Site in your browser, then drop the downloaded PDF onto this card.'
+          );
+        }
+        return arr;
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let checkedMagic = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        total += value.length;
+        if (total > MAX_SCHOLAR_PDF_BYTES) {
+          void reader.cancel();
+          throw new Error('PDF file exceeds the 50 MB size limit');
+        }
+        const chunkBuf = Buffer.from(value);
+        chunks.push(chunkBuf);
+        if (!checkedMagic && total >= 64) {
+          checkedMagic = true;
+          const head = Buffer.concat(chunks);
+          if (!hasPdfMagicHeader(head)) {
+            void reader.cancel();
+            throw new Error(
+              'Publisher returned a login or web page instead of a PDF. Open via Library Access / Publisher Site in your browser, then drop the downloaded PDF onto this card.'
+            );
+          }
+        }
+      }
+
+      const full = Buffer.concat(chunks);
+      if (!hasPdfMagicHeader(full)) {
+        throw new Error(
+          'Publisher returned a login or web page instead of a PDF. Open via Library Access / Publisher Site in your browser, then drop the downloaded PDF onto this card.'
+        );
+      }
+      return full;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   router.get('/scholar/search', requireAuth, async (req: AuthenticatedRequest, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {
@@ -4265,6 +4464,136 @@ export function createApiRouter(): Router {
       });
     }
   });
+
+  router.post('/scholar/import-pdf', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { pdfUrl, alternatePdfUrls, metadata, visibility } = req.body as {
+      pdfUrl?: string;
+      alternatePdfUrls?: string[];
+      metadata?: unknown;
+      visibility?: PaperVisibility;
+    };
+
+    const candidates = Array.from(
+      new Set(
+        [pdfUrl, ...(Array.isArray(alternatePdfUrls) ? alternatePdfUrls : [])]
+          .filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+          .map((u) => u.trim())
+      )
+    );
+
+    if (candidates.length === 0) {
+      res.status(400).json({ error: 'No Open Access PDF URL is available for this paper' });
+      return;
+    }
+
+    const safeVis: PaperVisibility = visibility === 'shared_all' ? 'shared_all' : 'private';
+    const override = parseScholarMetadataOverride(metadata);
+    const titleSlug = (override?.title || 'scholar_paper')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 72);
+    const originalFilename = `${titleSlug || 'scholar_paper'}.pdf`;
+
+    let lastError = 'Could not download PDF';
+    for (const candidate of candidates) {
+      let tempAbs = '';
+      try {
+        const pdfBuffer = await downloadVerifiedPublicPdf(candidate);
+        fs.mkdirSync(INBOX_DIR, { recursive: true });
+        tempAbs = resolveInside(INBOX_DIR, `.scholar_${crypto.randomUUID()}.pdf`);
+        fs.writeFileSync(tempAbs, pdfBuffer);
+        const result = await ingestPdfFile(
+          tempAbs,
+          originalFilename,
+          req.user!.id,
+          safeVis,
+          true,
+          override
+        );
+        if (result.status === 'error') {
+          res.status(422).json({ error: result.message });
+          return;
+        }
+        res.json({ result });
+        return;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Download failed';
+      } finally {
+        if (tempAbs && fs.existsSync(tempAbs)) {
+          try {
+            fs.unlinkSync(tempAbs);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+    }
+
+    const statusCode = /private|loopback|local|http:\/\/ and https:\/\//i.test(lastError) ? 400 : 422;
+    res.status(statusCode).json({ error: lastError });
+  });
+
+  router.post(
+    '/scholar/upload-pdf',
+    requireAuth,
+    upload.single('file'),
+    async (req: AuthenticatedRequest, res) => {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Select or drop a PDF file to import' });
+        return;
+      }
+
+      try {
+        const headBuf = Buffer.alloc(1024);
+        const fd = fs.openSync(file.path, 'r');
+        try {
+          const bytesRead = fs.readSync(fd, headBuf, 0, headBuf.length, 0);
+          if (!hasPdfMagicHeader(headBuf.subarray(0, bytesRead))) {
+            res.status(400).json({ error: 'Selected file is not a valid PDF document' });
+            return;
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+
+        let parsedMeta: unknown = undefined;
+        if (typeof req.body?.metadata === 'string' && req.body.metadata.trim()) {
+          try {
+            parsedMeta = JSON.parse(req.body.metadata);
+          } catch {
+            parsedMeta = undefined;
+          }
+        }
+
+        const safeVis: PaperVisibility =
+          req.body?.visibility === 'shared_all' ? 'shared_all' : 'private';
+        const override = parseScholarMetadataOverride(parsedMeta);
+        const result = await ingestPdfFile(
+          file.path,
+          file.originalname,
+          req.user!.id,
+          safeVis,
+          true,
+          override
+        );
+
+        if (result.status === 'error') {
+          res.status(422).json({ error: result.message });
+          return;
+        }
+        res.json({ result });
+      } finally {
+        if (fs.existsSync(file.path)) {
+          try {
+            fs.unlinkSync(file.path);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+    }
+  );
 
   // ---------------- TAG MANAGEMENT ----------------
   router.get('/tags', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -6147,6 +6476,162 @@ export function createApiRouter(): Router {
     }));
   }
 
+  function listCompletedDegreesForStudent(studentId: string): SupervisionRecord[] {
+    const rows = db
+      .prepare(
+        `SELECT * FROM supervision_records
+         WHERE student_user_id = ?
+         ORDER BY completed_date DESC, created_at DESC`
+      )
+      .all(studentId) as Array<{
+      id: string;
+      student_user_id: string | null;
+      student_username: string;
+      student_display_name: string;
+      degree: AcademicDegree;
+      expected_start_date: string;
+      expected_completion_date: string;
+      completed_date: string;
+      thesis_title: string;
+      outcome: string;
+      notes: string;
+      next_degree: string;
+      recorded_by_user_id: string | null;
+      created_at: string;
+    }>;
+
+    const getMembers = db.prepare(
+      `SELECT supervisor_user_id, supervisor_username, supervisor_display_name, relationship_type
+       FROM supervision_record_members
+       WHERE record_id = ?
+       ORDER BY CASE WHEN relationship_type = 'primary' THEN 0 ELSE 1 END, supervisor_display_name COLLATE NOCASE ASC`
+    );
+
+    return rows.map((r) => {
+      const members = getMembers.all(r.id) as Array<{
+        supervisor_user_id: string | null;
+        supervisor_username: string;
+        supervisor_display_name: string;
+        relationship_type: SupervisionRelationship;
+      }>;
+      const supervisors: SupervisionRecordMember[] = members.map((m) => ({
+        supervisorUserId: m.supervisor_user_id,
+        supervisorUsername: m.supervisor_username,
+        supervisorDisplayName: m.supervisor_display_name,
+        relationshipType: m.relationship_type,
+      }));
+      return {
+        id: r.id,
+        studentUserId: r.student_user_id,
+        studentUsername: r.student_username,
+        studentDisplayName: r.student_display_name,
+        degree: r.degree,
+        expectedStartDate: r.expected_start_date || '',
+        expectedCompletionDate: r.expected_completion_date || '',
+        completedDate: r.completed_date,
+        thesisTitle: r.thesis_title || '',
+        outcome: r.outcome || 'Completed',
+        notes: r.notes || '',
+        nextDegree: r.next_degree || '',
+        myRelationship: null,
+        supervisors,
+        recordedByUserId: r.recorded_by_user_id,
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  function listSupervisionRecordsForViewer(viewer: UserPublic): SupervisionRecord[] {
+    const rows =
+      viewer.role === 'admin'
+        ? (db
+            .prepare(
+              `SELECT * FROM supervision_records
+               ORDER BY completed_date DESC, created_at DESC`
+            )
+            .all() as Array<{
+            id: string;
+            student_user_id: string | null;
+            student_username: string;
+            student_display_name: string;
+            degree: AcademicDegree;
+            expected_start_date: string;
+            expected_completion_date: string;
+            completed_date: string;
+            thesis_title: string;
+            outcome: string;
+            notes: string;
+            next_degree: string;
+            recorded_by_user_id: string | null;
+            created_at: string;
+          }>)
+        : (db
+            .prepare(
+              `SELECT DISTINCT r.*
+               FROM supervision_records r
+               LEFT JOIN supervision_record_members srm ON srm.record_id = r.id
+               WHERE srm.supervisor_user_id = ? OR r.recorded_by_user_id = ?
+               ORDER BY r.completed_date DESC, r.created_at DESC`
+            )
+            .all(viewer.id, viewer.id) as Array<{
+            id: string;
+            student_user_id: string | null;
+            student_username: string;
+            student_display_name: string;
+            degree: AcademicDegree;
+            expected_start_date: string;
+            expected_completion_date: string;
+            completed_date: string;
+            thesis_title: string;
+            outcome: string;
+            notes: string;
+            next_degree: string;
+            recorded_by_user_id: string | null;
+            created_at: string;
+          }>);
+
+    const getMembers = db.prepare(
+      `SELECT supervisor_user_id, supervisor_username, supervisor_display_name, relationship_type
+       FROM supervision_record_members
+       WHERE record_id = ?
+       ORDER BY CASE WHEN relationship_type = 'primary' THEN 0 ELSE 1 END, supervisor_display_name COLLATE NOCASE ASC`
+    );
+
+    return rows.map((r) => {
+      const members = getMembers.all(r.id) as Array<{
+        supervisor_user_id: string | null;
+        supervisor_username: string;
+        supervisor_display_name: string;
+        relationship_type: SupervisionRelationship;
+      }>;
+      const supervisors: SupervisionRecordMember[] = members.map((m) => ({
+        supervisorUserId: m.supervisor_user_id,
+        supervisorUsername: m.supervisor_username,
+        supervisorDisplayName: m.supervisor_display_name,
+        relationshipType: m.relationship_type,
+      }));
+      const myEntry = supervisors.find((s) => s.supervisorUserId === viewer.id);
+      return {
+        id: r.id,
+        studentUserId: r.student_user_id,
+        studentUsername: r.student_username,
+        studentDisplayName: r.student_display_name,
+        degree: r.degree,
+        expectedStartDate: r.expected_start_date || '',
+        expectedCompletionDate: r.expected_completion_date || '',
+        completedDate: r.completed_date,
+        thesisTitle: r.thesis_title || '',
+        outcome: r.outcome || 'Completed',
+        notes: r.notes || '',
+        nextDegree: r.next_degree || '',
+        myRelationship: myEntry ? myEntry.relationshipType : null,
+        supervisors,
+        recordedByUserId: r.recorded_by_user_id,
+        createdAt: r.created_at,
+      };
+    });
+  }
+
   function hydrateSupervisorStudent(
     studentRow: {
       id: string;
@@ -6160,11 +6645,13 @@ export function createApiRouter(): Router {
   ): SupervisorStudentRecord {
     const prof = db
       .prepare(
-        'SELECT degree, expected_start_date, expected_completion_date, notes FROM student_profiles WHERE user_id = ?'
+        'SELECT degree, degree_status, completed_at, expected_start_date, expected_completion_date, notes FROM student_profiles WHERE user_id = ?'
       )
       .get(studentRow.id) as
       | {
           degree: AcademicDegree;
+          degree_status: DegreeStatus;
+          completed_at: string;
           expected_start_date: string;
           expected_completion_date: string;
           notes: string;
@@ -6190,6 +6677,8 @@ export function createApiRouter(): Router {
       avatarId: normalizeAvatarId(studentRow.avatar_id),
       isActive: Boolean(studentRow.is_active),
       degree: prof?.degree || 'Doctorate',
+      degreeStatus: prof?.degree_status === 'completed' ? 'completed' : 'active',
+      completedAt: prof?.completed_at || '',
       expectedStartDate: prof?.expected_start_date || '',
       expectedCompletionDate: prof?.expected_completion_date || '',
       notes: canViewDetails ? prof?.notes || '' : '',
@@ -6207,6 +6696,7 @@ export function createApiRouter(): Router {
           },
       assignedPapers: canViewDetails ? getStudentAssignedPapers(studentRow.id) : [],
       milestones: canViewDetails ? listMilestonesForStudent(studentRow.id) : [],
+      completedDegrees: canViewDetails ? listCompletedDegreesForStudent(studentRow.id) : [],
     };
   }
 
@@ -6267,6 +6757,7 @@ export function createApiRouter(): Router {
     requireSupervisorOrAdmin,
     (req: AuthenticatedRequest, res) => {
       const user = req.user!;
+      syncDueMilestoneRemindersForUser(user.id);
       const memberRows = db
         .prepare(
           `SELECT id, username, display_name, email, avatar_id, is_active
@@ -6370,10 +6861,15 @@ export function createApiRouter(): Router {
         }
       }
 
+      const records = listSupervisionRecordsForViewer(user);
+      const notificationPreferences = getUserNotificationPreferences(user.id);
+
       const payload: SupervisorOverviewResponse = {
         students,
         allSupervisors,
         assignablePapers,
+        records,
+        notificationPreferences,
         summary: {
           supervisedCount: teamStudents.length,
           totalStudents: students.length,
@@ -6381,6 +6877,7 @@ export function createApiRouter(): Router {
           completedAssignedPapers,
           upcomingMilestonesCount,
           overdueMilestonesCount,
+          completedDegreesCount: records.length,
         },
       };
 
@@ -6647,6 +7144,455 @@ export function createApiRouter(): Router {
   );
 
   router.post(
+    '/supervisor/students/:studentId/complete-degree',
+    requireAuth,
+    requireSupervisorOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const actor = req.user!;
+      const studentId = String(req.params.studentId);
+      const studentRow = db
+        .prepare(
+          "SELECT id, username, display_name, email, avatar_id, is_active FROM users WHERE id = ? AND role = 'member'"
+        )
+        .get(studentId) as
+        | {
+            id: string;
+            username: string;
+            display_name: string;
+            email: string;
+            avatar_id: string;
+            is_active: number;
+          }
+        | undefined;
+
+      if (!studentRow) {
+        res.status(404).json({ error: 'Student account not found' });
+        return;
+      }
+      if (!canManageStudent(actor, studentId)) {
+        res.status(403).json({ error: 'You are not assigned to this student supervision team' });
+        return;
+      }
+
+      const {
+        completedDate,
+        thesisTitle,
+        outcome,
+        notes,
+        enrollNextDegree,
+        nextDegree,
+        nextStartDate,
+        nextCompletionDate,
+        nextNotes,
+      } = req.body as {
+        completedDate?: string;
+        thesisTitle?: string;
+        outcome?: string;
+        notes?: string;
+        enrollNextDegree?: boolean;
+        nextDegree?: AcademicDegree;
+        nextStartDate?: string;
+        nextCompletionDate?: string;
+        nextNotes?: string;
+      };
+
+      const cleanCompletedDate =
+        typeof completedDate === 'string' && completedDate.trim()
+          ? completedDate.trim()
+          : new Date().toISOString().slice(0, 10);
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanCompletedDate)) {
+        res.status(400).json({ error: 'Completion date must be YYYY-MM-DD' });
+        return;
+      }
+      if (
+        (nextStartDate !== undefined && !isValidIsoDateOnly(nextStartDate)) ||
+        (nextCompletionDate !== undefined && !isValidIsoDateOnly(nextCompletionDate))
+      ) {
+        res.status(400).json({ error: 'Next degree dates must be YYYY-MM-DD' });
+        return;
+      }
+
+      const existingProf = db
+        .prepare(
+          'SELECT degree, expected_start_date, expected_completion_date, notes FROM student_profiles WHERE user_id = ?'
+        )
+        .get(studentId) as
+        | {
+            degree: AcademicDegree;
+            expected_start_date: string;
+            expected_completion_date: string;
+            notes: string;
+          }
+        | undefined;
+
+      const currentDegree: AcademicDegree = existingProf?.degree || 'Doctorate';
+      const currentStart = existingProf?.expected_start_date || '';
+      const currentExpectedEnd = existingProf?.expected_completion_date || '';
+      const cleanThesisTitle = typeof thesisTitle === 'string' ? thesisTitle.trim().slice(0, 240) : '';
+      const cleanOutcome =
+        typeof outcome === 'string' && outcome.trim()
+          ? outcome.trim().slice(0, 80)
+          : 'Completed';
+      const cleanNotes =
+        typeof notes === 'string' && notes.trim()
+          ? notes.trim().slice(0, 1000)
+          : existingProf?.notes || '';
+
+      const wantsNext = Boolean(enrollNextDegree);
+      const validNextDegree: AcademicDegree = ALLOWED_DEGREES.includes(nextDegree as AcademicDegree)
+        ? (nextDegree as AcademicDegree)
+        : currentDegree === 'Honours'
+          ? 'Masters'
+          : currentDegree === 'Masters'
+            ? 'Doctorate'
+            : 'Postdoc';
+
+      const recordId = crypto.randomUUID();
+      const now = new Date().toISOString();
+
+      db.transaction(() => {
+        db.prepare(
+          `INSERT INTO supervision_records (
+             id, student_user_id, student_username, student_display_name, degree,
+             expected_start_date, expected_completion_date, completed_date,
+             thesis_title, outcome, notes, next_degree, recorded_by_user_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          recordId,
+          studentRow.id,
+          studentRow.username,
+          studentRow.display_name,
+          currentDegree,
+          currentStart,
+          currentExpectedEnd,
+          cleanCompletedDate,
+          cleanThesisTitle,
+          cleanOutcome,
+          cleanNotes,
+          wantsNext ? validNextDegree : '',
+          actor.id,
+          now
+        );
+
+        const { primarySupervisor, coSupervisors } = getStudentSupervisionLinks(studentId);
+        const insMember = db.prepare(
+          `INSERT OR IGNORE INTO supervision_record_members (
+             record_id, supervisor_user_id, supervisor_username, supervisor_display_name, relationship_type
+           ) VALUES (?, ?, ?, ?, ?)`
+        );
+
+        if (primarySupervisor) {
+          insMember.run(
+            recordId,
+            primarySupervisor.userId,
+            primarySupervisor.username,
+            primarySupervisor.displayName,
+            'primary'
+          );
+        } else {
+          insMember.run(recordId, actor.id, actor.username, actor.displayName, 'primary');
+          db.prepare(
+            "INSERT OR IGNORE INTO supervision_links (student_user_id, supervisor_user_id, relationship_type, created_at) VALUES (?, ?, 'primary', ?)"
+          ).run(studentId, actor.id, now);
+        }
+        for (const co of coSupervisors) {
+          insMember.run(recordId, co.userId, co.username, co.displayName, 'co_supervisor');
+        }
+
+        if (wantsNext) {
+          db.prepare(
+            `INSERT INTO student_profiles (
+               user_id, degree, degree_status, completed_at, expected_start_date, expected_completion_date, notes, updated_at
+             ) VALUES (?, ?, 'active', '', ?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+               degree = excluded.degree,
+               degree_status = 'active',
+               completed_at = '',
+               expected_start_date = excluded.expected_start_date,
+               expected_completion_date = excluded.expected_completion_date,
+               notes = excluded.notes,
+               updated_at = excluded.updated_at`
+          ).run(
+            studentId,
+            validNextDegree,
+            (nextStartDate || cleanCompletedDate).trim(),
+            (nextCompletionDate || '').trim(),
+            typeof nextNotes === 'string' ? nextNotes.trim().slice(0, 1000) : '',
+            now
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO student_profiles (
+               user_id, degree, degree_status, completed_at, expected_start_date, expected_completion_date, notes, updated_at
+             ) VALUES (?, ?, 'completed', ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+               degree_status = 'completed',
+               completed_at = excluded.completed_at,
+               updated_at = excluded.updated_at`
+          ).run(
+            studentId,
+            currentDegree,
+            cleanCompletedDate,
+            currentStart,
+            currentExpectedEnd,
+            existingProf?.notes || '',
+            now
+          );
+        }
+      })();
+
+      const createdRecord = listSupervisionRecordsForViewer(actor).find((r) => r.id === recordId);
+      res.status(201).json({
+        student: hydrateSupervisorStudent(studentRow, actor),
+        record: createdRecord,
+      });
+    }
+  );
+
+  router.post(
+    '/supervisor/students/:studentId/enroll-degree',
+    requireAuth,
+    requireSupervisorOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const actor = req.user!;
+      const studentId = String(req.params.studentId);
+      const studentRow = db
+        .prepare(
+          "SELECT id, username, display_name, email, avatar_id, is_active FROM users WHERE id = ? AND role = 'member'"
+        )
+        .get(studentId) as
+        | {
+            id: string;
+            username: string;
+            display_name: string;
+            email: string;
+            avatar_id: string;
+            is_active: number;
+          }
+        | undefined;
+
+      if (!studentRow) {
+        res.status(404).json({ error: 'Student account not found' });
+        return;
+      }
+      if (!canManageStudent(actor, studentId)) {
+        res.status(403).json({ error: 'You are not assigned to this student supervision team' });
+        return;
+      }
+
+      const {
+        degree,
+        expectedStartDate,
+        expectedCompletionDate,
+        notes,
+        primarySupervisorId,
+        coSupervisorIds,
+      } = req.body as {
+        degree?: AcademicDegree;
+        expectedStartDate?: string;
+        expectedCompletionDate?: string;
+        notes?: string;
+        primarySupervisorId?: string | null;
+        coSupervisorIds?: string[];
+      };
+
+      const nextDegree: AcademicDegree = ALLOWED_DEGREES.includes(degree as AcademicDegree)
+        ? (degree as AcademicDegree)
+        : 'Doctorate';
+
+      if (
+        (expectedStartDate !== undefined && !isValidIsoDateOnly(expectedStartDate)) ||
+        (expectedCompletionDate !== undefined && !isValidIsoDateOnly(expectedCompletionDate))
+      ) {
+        res.status(400).json({ error: 'Start and completion dates must be YYYY-MM-DD' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      try {
+        db.transaction(() => {
+          db.prepare(
+            `INSERT INTO student_profiles (
+               user_id, degree, degree_status, completed_at, expected_start_date, expected_completion_date, notes, updated_at
+             ) VALUES (?, ?, 'active', '', ?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+               degree = excluded.degree,
+               degree_status = 'active',
+               completed_at = '',
+               expected_start_date = excluded.expected_start_date,
+               expected_completion_date = excluded.expected_completion_date,
+               notes = excluded.notes,
+               updated_at = excluded.updated_at`
+          ).run(
+            studentId,
+            nextDegree,
+            (expectedStartDate || new Date().toISOString().slice(0, 10)).trim(),
+            (expectedCompletionDate || '').trim(),
+            (notes || '').trim().slice(0, 1000),
+            now
+          );
+
+          if (primarySupervisorId !== undefined || coSupervisorIds !== undefined) {
+            const currentLinks = getStudentSupervisionLinks(studentId);
+            const effPrimary =
+              primarySupervisorId !== undefined
+                ? primarySupervisorId
+                : currentLinks.primarySupervisor?.userId ?? null;
+            const effCo =
+              coSupervisorIds !== undefined
+                ? coSupervisorIds
+                : currentLinks.coSupervisors.map((c) => c.userId);
+            applySupervisionLinks(studentId, effPrimary, effCo);
+          }
+        })();
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Could not enroll student in new degree',
+        });
+        return;
+      }
+
+      res.json(hydrateSupervisorStudent(studentRow, actor));
+    }
+  );
+
+  router.post(
+    '/supervisor/records',
+    requireAuth,
+    requireSupervisorOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const actor = req.user!;
+      const {
+        studentDisplayName,
+        studentUsername,
+        degree,
+        expectedStartDate,
+        expectedCompletionDate,
+        completedDate,
+        thesisTitle,
+        outcome,
+        notes,
+        relationshipType,
+      } = req.body as {
+        studentDisplayName?: string;
+        studentUsername?: string;
+        degree?: AcademicDegree;
+        expectedStartDate?: string;
+        expectedCompletionDate?: string;
+        completedDate?: string;
+        thesisTitle?: string;
+        outcome?: string;
+        notes?: string;
+        relationshipType?: SupervisionRelationship;
+      };
+
+      const cleanDisplay = typeof studentDisplayName === 'string' ? studentDisplayName.trim() : '';
+      if (!cleanDisplay) {
+        res.status(400).json({ error: 'Student name is required' });
+        return;
+      }
+      const cleanDegree: AcademicDegree = ALLOWED_DEGREES.includes(degree as AcademicDegree)
+        ? (degree as AcademicDegree)
+        : 'Doctorate';
+      const cleanCompletedDate =
+        typeof completedDate === 'string' && completedDate.trim()
+          ? completedDate.trim()
+          : new Date().toISOString().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanCompletedDate)) {
+        res.status(400).json({ error: 'Completed date must be YYYY-MM-DD' });
+        return;
+      }
+      if (
+        (expectedStartDate !== undefined && !isValidIsoDateOnly(expectedStartDate)) ||
+        (expectedCompletionDate !== undefined && !isValidIsoDateOnly(expectedCompletionDate))
+      ) {
+        res.status(400).json({ error: 'Start and expected completion dates must be YYYY-MM-DD' });
+        return;
+      }
+
+      const cleanUserHandle = typeof studentUsername === 'string'
+        ? studentUsername.trim().replace(/^@+/, '').toLowerCase()
+        : '';
+      const matchedStudent = cleanUserHandle
+        ? (db
+            .prepare("SELECT id, username FROM users WHERE username = ? COLLATE NOCASE AND role = 'member'")
+            .get(cleanUserHandle) as { id: string; username: string } | undefined)
+        : undefined;
+
+      const recordId = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const rel: SupervisionRelationship =
+        relationshipType === 'co_supervisor' ? 'co_supervisor' : 'primary';
+
+      db.transaction(() => {
+        db.prepare(
+          `INSERT INTO supervision_records (
+             id, student_user_id, student_username, student_display_name, degree,
+             expected_start_date, expected_completion_date, completed_date,
+             thesis_title, outcome, notes, next_degree, recorded_by_user_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
+        ).run(
+          recordId,
+          matchedStudent?.id || null,
+          matchedStudent?.username || cleanUserHandle || cleanDisplay.toLowerCase().replace(/[^a-z0-9]+/g, '.'),
+          cleanDisplay.slice(0, 80),
+          cleanDegree,
+          (expectedStartDate || '').trim(),
+          (expectedCompletionDate || '').trim(),
+          cleanCompletedDate,
+          (thesisTitle || '').trim().slice(0, 240),
+          (outcome || '').trim().slice(0, 80) || 'Completed',
+          (notes || '').trim().slice(0, 1000),
+          actor.id,
+          now
+        );
+
+        db.prepare(
+          `INSERT INTO supervision_record_members (
+             record_id, supervisor_user_id, supervisor_username, supervisor_display_name, relationship_type
+           ) VALUES (?, ?, ?, ?, ?)`
+        ).run(recordId, actor.id, actor.username, actor.displayName, rel);
+      })();
+
+      const created = listSupervisionRecordsForViewer(actor).find((r) => r.id === recordId);
+      res.status(201).json({ record: created });
+    }
+  );
+
+  router.delete(
+    '/supervisor/records/:recordId',
+    requireAuth,
+    requireSupervisorOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const actor = req.user!;
+      const recordId = String(req.params.recordId);
+      const existing = db
+        .prepare('SELECT id, recorded_by_user_id FROM supervision_records WHERE id = ?')
+        .get(recordId) as { id: string; recorded_by_user_id: string | null } | undefined;
+
+      if (!existing) {
+        res.status(404).json({ error: 'Supervision record not found' });
+        return;
+      }
+
+      const isTeamMember = db
+        .prepare(
+          'SELECT 1 AS hit FROM supervision_record_members WHERE record_id = ? AND supervisor_user_id = ?'
+        )
+        .get(recordId, actor.id);
+
+      if (actor.role !== 'admin' && existing.recorded_by_user_id !== actor.id && !isTeamMember) {
+        res.status(403).json({ error: 'Permission denied for this supervision record' });
+        return;
+      }
+
+      db.prepare('DELETE FROM supervision_records WHERE id = ?').run(recordId);
+      res.json({ ok: true });
+    }
+  );
+
+  router.post(
     '/supervisor/students/:studentId/assignments',
     requireAuth,
     requireSupervisorOrAdmin,
@@ -6810,10 +7756,10 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const studentExists = db
-        .prepare("SELECT id FROM users WHERE id = ? AND role = 'member' AND is_active = 1")
-        .get(cleanStudentId);
-      if (!studentExists) {
+      const studentRow = db
+        .prepare("SELECT id, display_name FROM users WHERE id = ? AND role = 'member' AND is_active = 1")
+        .get(cleanStudentId) as { id: string; display_name: string } | undefined;
+      if (!studentRow) {
         res.status(404).json({ error: 'Active student not found' });
         return;
       }
@@ -6865,6 +7811,16 @@ export function createApiRouter(): Router {
           now
         );
 
+        // If student had no supervision link yet, attach acting supervisor as primary
+        const hasAnyLink = db
+          .prepare('SELECT 1 AS hit FROM supervision_links WHERE student_user_id = ? LIMIT 1')
+          .get(cleanStudentId);
+        if (!hasAnyLink) {
+          db.prepare(
+            "INSERT INTO supervision_links (student_user_id, supervisor_user_id, relationship_type, created_at) VALUES (?, ?, 'primary', ?)"
+          ).run(cleanStudentId, actor.id, now);
+        }
+
         if (safePaperId) {
           db.prepare('DELETE FROM paper_dismissals WHERE paper_id = ? AND user_id = ?').run(
             safePaperId,
@@ -6888,15 +7844,50 @@ export function createApiRouter(): Router {
         }
       })();
 
-      createOrBatchNotification({
-        recipientUserId: cleanStudentId,
-        actorUserId: actor.id,
-        actorUsername: actor.username,
-        type: 'supervisor_milestone',
-        paperId: safePaperId,
-        paperTitle: cleanTitle,
-        milestoneSummary: `@${actor.username} set ${cleanCategory} date: "${cleanTitle}" (${cleanDueDate}${cleanDueTime ? ` ${cleanDueTime}` : ''})`,
-      });
+      const studentPrefs = getUserNotificationPreferences(cleanStudentId);
+      if (studentPrefs.notifyOnDeadlineCreated) {
+        createOrBatchNotification({
+          recipientUserId: cleanStudentId,
+          actorUserId: actor.id,
+          actorUsername: actor.username,
+          type: 'supervisor_milestone',
+          paperId: safePaperId,
+          paperTitle: cleanTitle,
+          milestoneSummary: `@${actor.username} set ${cleanCategory} date: "${cleanTitle}" (${cleanDueDate}${cleanDueTime ? ` ${cleanDueTime}` : ''})`,
+        });
+      }
+
+      // Notify team co-supervisors / primary supervisor (plus actor if self-notifications enabled)
+      const { primarySupervisor, coSupervisors } = getStudentSupervisionLinks(cleanStudentId);
+      const teamSupervisorIds = new Set<string>(
+        [primarySupervisor?.userId, ...coSupervisors.map((c) => c.userId)].filter(
+          (uid): uid is string => Boolean(uid)
+        )
+      );
+      teamSupervisorIds.add(actor.id);
+
+      for (const supId of teamSupervisorIds) {
+        const supPrefs = getUserNotificationPreferences(supId);
+        if (supId === actor.id && !supPrefs.includeSelfCreated) continue;
+        if (!supPrefs.notifyOnDeadlineCreated) continue;
+        if (supId !== actor.id) {
+          createOrBatchNotification({
+            recipientUserId: supId,
+            actorUserId: actor.id,
+            actorUsername: actor.username,
+            type: 'supervisor_milestone',
+            paperId: safePaperId,
+            paperTitle: cleanTitle,
+            milestoneSummary: `@${actor.username} scheduled ${cleanCategory} for ${studentRow.display_name}: "${cleanTitle}" (${cleanDueDate}${cleanDueTime ? ` ${cleanDueTime}` : ''})`,
+          });
+        }
+      }
+
+      // Trigger immediate reminder check if this date is already within reminder window or overdue
+      syncDueMilestoneRemindersForUser(cleanStudentId);
+      for (const supId of teamSupervisorIds) {
+        syncDueMilestoneRemindersForUser(supId);
+      }
 
       const created = listMilestonesForStudent(cleanStudentId).find((m) => m.id === id);
       res.status(201).json({ milestone: created });
@@ -6955,10 +7946,56 @@ export function createApiRouter(): Router {
       nextStatus === 'completed' ? existing.completed_at || new Date().toISOString() : null;
     const now = new Date().toISOString();
 
+    const notifyTeamCompletion = (completedNow: boolean, labelTitle: string, paperIdForNotif: string | null) => {
+      const { primarySupervisor, coSupervisors } = getStudentSupervisionLinks(existing.student_user_id);
+      const studentInfo = db
+        .prepare('SELECT display_name FROM users WHERE id = ?')
+        .get(existing.student_user_id) as { display_name?: string } | undefined;
+      const stuName = studentInfo?.display_name || 'Student';
+      const supIds = new Set<string>(
+        [existing.supervisor_user_id, primarySupervisor?.userId, ...coSupervisors.map((c) => c.userId)].filter(
+          (id): id is string => Boolean(id)
+        )
+      );
+      for (const supId of supIds) {
+        if (supId === actor.id) continue;
+        if (!getUserNotificationPreferences(supId).notifyOnDeadlineCompleted) continue;
+        createOrBatchNotification({
+          recipientUserId: supId,
+          actorUserId: actor.id,
+          actorUsername: actor.username,
+          type: 'supervisor_milestone',
+          paperId: paperIdForNotif,
+          paperTitle: labelTitle,
+          milestoneSummary: completedNow
+            ? `${stuName} completed "${labelTitle}"`
+            : `${stuName} reopened "${labelTitle}"`,
+        });
+      }
+      if (actor.id !== existing.student_user_id) {
+        if (getUserNotificationPreferences(existing.student_user_id).notifyOnDeadlineCompleted) {
+          createOrBatchNotification({
+            recipientUserId: existing.student_user_id,
+            actorUserId: actor.id,
+            actorUsername: actor.username,
+            type: 'supervisor_milestone',
+            paperId: paperIdForNotif,
+            paperTitle: labelTitle,
+            milestoneSummary: completedNow
+              ? `@${actor.username} marked "${labelTitle}" completed`
+              : `@${actor.username} reopened "${labelTitle}"`,
+          });
+        }
+      }
+    };
+
     if (!isSupervisorManager) {
       db.prepare(
         'UPDATE supervisor_milestones SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?'
       ).run(nextStatus, nextCompletedAt, now, milestoneId);
+      if (nextStatus !== existing.status) {
+        notifyTeamCompletion(nextStatus === 'completed', existing.title, existing.linked_paper_id);
+      }
       const updated = listMilestonesForStudent(existing.student_user_id).find(
         (m) => m.id === milestoneId
       );
@@ -6997,23 +8034,55 @@ export function createApiRouter(): Router {
       return;
     }
 
-    db.prepare(
-      `UPDATE supervisor_milestones
-       SET title = ?, category = ?, due_date = ?, due_time = ?, notes = ?,
-           linked_paper_id = ?, status = ?, completed_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextTitle,
-      nextCategory,
-      nextDueDate,
-      nextDueTime,
-      nextNotes,
-      nextLinkedPaper,
-      nextStatus,
-      nextCompletedAt,
-      now,
-      milestoneId
-    );
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE supervisor_milestones
+         SET title = ?, category = ?, due_date = ?, due_time = ?, notes = ?,
+             linked_paper_id = ?, status = ?, completed_at = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        nextTitle,
+        nextCategory,
+        nextDueDate,
+        nextDueTime,
+        nextNotes,
+        nextLinkedPaper,
+        nextStatus,
+        nextCompletedAt,
+        now,
+        milestoneId
+      );
+
+      if (nextLinkedPaper && nextLinkedPaper !== existing.linked_paper_id) {
+        db.prepare('DELETE FROM paper_dismissals WHERE paper_id = ? AND user_id = ?').run(
+          nextLinkedPaper,
+          existing.student_user_id
+        );
+        const pRow = db
+          .prepare('SELECT owner_id, visibility FROM papers WHERE id = ?')
+          .get(nextLinkedPaper) as { owner_id: string; visibility: PaperVisibility } | undefined;
+        if (pRow && pRow.owner_id !== existing.student_user_id && pRow.visibility !== 'shared_all') {
+          db.prepare(
+            `INSERT OR IGNORE INTO paper_shares (paper_id, user_id, permission, shared_by_user_id, created_at)
+             VALUES (?, ?, 'read', ?, ?)`
+          ).run(nextLinkedPaper, existing.student_user_id, actor.id, now);
+          if (pRow.visibility === 'private') {
+            db.prepare("UPDATE papers SET visibility = 'restricted', updated_at = ? WHERE id = ?").run(
+              now,
+              nextLinkedPaper
+            );
+          }
+        }
+      }
+    })();
+
+    if (nextStatus !== existing.status) {
+      notifyTeamCompletion(nextStatus === 'completed', nextTitle, nextLinkedPaper);
+    }
+    if (nextDueDate !== existing.due_date && nextStatus === 'pending') {
+      syncDueMilestoneRemindersForUser(existing.student_user_id);
+      syncDueMilestoneRemindersForUser(actor.id);
+    }
 
     const updated = listMilestonesForStudent(existing.student_user_id).find(
       (m) => m.id === milestoneId
@@ -7048,13 +8117,16 @@ export function createApiRouter(): Router {
 
   router.get('/supervision/me', requireAuth, (req: AuthenticatedRequest, res) => {
     const user = req.user!;
+    syncDueMilestoneRemindersForUser(user.id);
     const prof = db
       .prepare(
-        'SELECT degree, expected_start_date, expected_completion_date, notes FROM student_profiles WHERE user_id = ?'
+        'SELECT degree, degree_status, completed_at, expected_start_date, expected_completion_date, notes FROM student_profiles WHERE user_id = ?'
       )
       .get(user.id) as
       | {
           degree: AcademicDegree;
+          degree_status: DegreeStatus;
+          completed_at: string;
           expected_start_date: string;
           expected_completion_date: string;
           notes: string;
@@ -7065,6 +8137,8 @@ export function createApiRouter(): Router {
     const payload: StudentSupervisionOverview = {
       profile: {
         degree: prof?.degree || 'Doctorate',
+        degreeStatus: prof?.degree_status === 'completed' ? 'completed' : 'active',
+        completedAt: prof?.completed_at || '',
         expectedStartDate: prof?.expected_start_date || '',
         expectedCompletionDate: prof?.expected_completion_date || '',
         notes: prof?.notes || '',
@@ -7074,6 +8148,8 @@ export function createApiRouter(): Router {
       readingActivity: getStudentReadingActivity(user.id),
       assignedPapers: getStudentAssignedPapers(user.id),
       milestones: listMilestonesForStudent(user.id),
+      completedDegrees: listCompletedDegreesForStudent(user.id),
+      notificationPreferences: getUserNotificationPreferences(user.id),
     };
 
     res.json(payload);

@@ -41,6 +41,7 @@ export interface UserPublic {
   namingPattern: NamingPattern;
   geminiConfigured: boolean;
   geminiKeyHint: string;
+  libraryProxyUrl: string;
 }
 
 export interface TagItem {
@@ -534,6 +535,7 @@ export interface RssEntry {
 }
 
 export type AcademicDegree = 'Honours' | 'Masters' | 'Doctorate' | 'Postdoc';
+export type DegreeStatus = 'active' | 'completed';
 export type SupervisionRelationship = 'primary' | 'co_supervisor';
 export type SupervisorMilestoneCategory =
   | 'chapter'
@@ -543,6 +545,41 @@ export type SupervisorMilestoneCategory =
   | 'report'
   | 'other';
 export type SupervisorMilestoneStatus = 'pending' | 'completed';
+
+export interface NotificationPreferences {
+  notifyOnDeadlineCreated: boolean;
+  notifyOnDeadlineCompleted: boolean;
+  notifyUpcomingDeadlines: boolean;
+  reminderDaysBefore: number;
+  notifyOverdueDeadlines: boolean;
+  includeSelfCreated: boolean;
+}
+
+export interface SupervisionRecordMember {
+  supervisorUserId: string | null;
+  supervisorUsername: string;
+  supervisorDisplayName: string;
+  relationshipType: SupervisionRelationship;
+}
+
+export interface SupervisionRecord {
+  id: string;
+  studentUserId: string | null;
+  studentUsername: string;
+  studentDisplayName: string;
+  degree: AcademicDegree;
+  expectedStartDate: string;
+  expectedCompletionDate: string;
+  completedDate: string;
+  thesisTitle: string;
+  outcome: string;
+  notes: string;
+  nextDegree: string;
+  myRelationship: SupervisionRelationship | null;
+  supervisors: SupervisionRecordMember[];
+  recordedByUserId: string | null;
+  createdAt: string;
+}
 
 export interface SupervisorBrief {
   userId: string;
@@ -607,6 +644,8 @@ export interface SupervisorStudentRecord {
   avatarId: AcademicAvatarId;
   isActive: boolean;
   degree: AcademicDegree;
+  degreeStatus: DegreeStatus;
+  completedAt: string;
   expectedStartDate: string;
   expectedCompletionDate: string;
   notes: string;
@@ -616,6 +655,7 @@ export interface SupervisorStudentRecord {
   readingActivity: StudentReadingActivitySummary;
   assignedPapers: StudentAssignedPaper[];
   milestones: SupervisorMilestone[];
+  completedDegrees: SupervisionRecord[];
 }
 
 export interface SupervisorAssignablePaper {
@@ -638,6 +678,8 @@ export interface SupervisorOverviewResponse {
   students: SupervisorStudentRecord[];
   allSupervisors: SupervisorOption[];
   assignablePapers: SupervisorAssignablePaper[];
+  records: SupervisionRecord[];
+  notificationPreferences: NotificationPreferences;
   summary: {
     supervisedCount: number;
     totalStudents: number;
@@ -645,12 +687,15 @@ export interface SupervisorOverviewResponse {
     completedAssignedPapers: number;
     upcomingMilestonesCount: number;
     overdueMilestonesCount: number;
+    completedDegreesCount: number;
   };
 }
 
 export interface StudentSupervisionOverview {
   profile: {
     degree: AcademicDegree;
+    degreeStatus: DegreeStatus;
+    completedAt: string;
     expectedStartDate: string;
     expectedCompletionDate: string;
     notes: string;
@@ -660,4 +705,6 @@ export interface StudentSupervisionOverview {
   readingActivity: StudentReadingActivitySummary;
   assignedPapers: StudentAssignedPaper[];
   milestones: SupervisorMilestone[];
+  completedDegrees: SupervisionRecord[];
+  notificationPreferences: NotificationPreferences;
 }

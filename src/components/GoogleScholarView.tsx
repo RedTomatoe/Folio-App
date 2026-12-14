@@ -1,12 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   BookmarkPlus,
+  BookOpen,
+  Building2,
   Check,
   Copy,
+  Download,
   ExternalLink,
+  FileUp,
   FolderPlus,
   Globe,
   GraduationCap,
+  Loader2,
   Quote,
   Search,
   Upload,
@@ -29,15 +35,26 @@ interface GoogleScholarViewProps {
   templates: CitationTemplate[];
   defaultTemplateId?: string;
   citationCollections: CitationCollection[];
+  libraryProxyUrl?: string;
   onCollectionsChanged: () => void;
+  onPaperImported: (paperId?: string) => void;
+  onOpenPaperById: (paperId: string) => void;
+  onOpenSettings: () => void;
   onOpenManualUpload: () => void;
   onNotify: (msg: string) => void;
+}
+
+interface CardImportState {
+  status: 'idle' | 'importing' | 'imported' | 'error';
+  paperId?: string;
+  message?: string;
+  isDuplicate?: boolean;
 }
 
 function toSafeHttpUrl(raw: string): string | null {
   if (!raw) return null;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(raw.trim());
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
       return parsed.toString();
     }
@@ -45,6 +62,22 @@ function toSafeHttpUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+function buildLibraryAccessUrl(proxyPrefix: string | undefined, targetUrl: string): string | null {
+  const safeProxy = toSafeHttpUrl(proxyPrefix || '');
+  const safeTarget = toSafeHttpUrl(targetUrl);
+  if (!safeProxy || !safeTarget) return null;
+
+  const trimmedProxy = (proxyPrefix || '').trim();
+  if (trimmedProxy.includes('{url}')) {
+    return toSafeHttpUrl(trimmedProxy.replace(/\{url\}/g, encodeURIComponent(safeTarget)));
+  }
+  if (trimmedProxy.endsWith('=') || trimmedProxy.endsWith('?')) {
+    return toSafeHttpUrl(`${trimmedProxy}${encodeURIComponent(safeTarget)}`);
+  }
+  const sep = trimmedProxy.includes('?') ? '&url=' : '?url=';
+  return toSafeHttpUrl(`${trimmedProxy}${sep}${encodeURIComponent(safeTarget)}`);
 }
 
 function toCitationSource(item: ScholarSearchResult): CitationSource {
@@ -60,11 +93,24 @@ function toCitationSource(item: ScholarSearchResult): CitationSource {
   };
 }
 
+function toScholarImportMetadata(
+  item: ScholarSearchResult
+): Partial<CitationSource> & { abstract?: string } {
+  return {
+    ...toCitationSource(item),
+    abstract: item.abstract,
+  };
+}
+
 export function GoogleScholarView({
   templates,
   defaultTemplateId,
   citationCollections,
+  libraryProxyUrl,
   onCollectionsChanged,
+  onPaperImported,
+  onOpenPaperById,
+  onOpenSettings,
   onOpenManualUpload,
   onNotify,
 }: GoogleScholarViewProps) {
@@ -75,6 +121,11 @@ export function GoogleScholarView({
   const [hasSearched, setHasSearched] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [results, setResults] = useState<ScholarSearchResult[]>([]);
+
+  // Per-result direct import / drop upload state
+  const [importStates, setImportStates] = useState<Record<string, CardImportState>>({});
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   // Direct citation modal state
   const [citeTarget, setCiteTarget] = useState<ScholarSearchResult | null>(null);
@@ -147,6 +198,7 @@ export function GoogleScholarView({
     setSearching(true);
     setHasSearched(true);
     setSearchError(null);
+    setImportStates({});
     try {
       const parsedYear = yearFrom.trim() ? Number(yearFrom.trim()) : null;
       const res = await api.searchScholar({
@@ -166,6 +218,98 @@ export function GoogleScholarView({
   function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
     void runSearch();
+  }
+
+  async function handleDirectImport(item: ScholarSearchResult) {
+    if (!item.pdfUrl) return;
+    setImportStates((prev) => ({
+      ...prev,
+      [item.id]: { status: 'importing' },
+    }));
+
+    try {
+      const { result } = await api.importScholarPdf({
+        pdfUrl: item.pdfUrl,
+        alternatePdfUrls: item.alternatePdfUrls,
+        metadata: toScholarImportMetadata(item),
+      });
+
+      const isDup = result.status === 'duplicate';
+      setImportStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: 'imported',
+          paperId: result.paperId,
+          isDuplicate: isDup,
+          message: result.message,
+        },
+      }));
+      onPaperImported(result.paperId);
+      onNotify(
+        isDup
+          ? 'This PDF is already in your library'
+          : `Imported "${result.title || item.title}" into your library`
+      );
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Could not download PDF automatically. Open via Library Access or Publisher Site and drop the PDF onto this card.';
+      setImportStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: 'error',
+          message,
+        },
+      }));
+    }
+  }
+
+  async function handleCardPdfFile(item: ScholarSearchResult, file: File | null | undefined) {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setImportStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: 'error',
+          message: 'Please choose or drop a valid PDF file (.pdf).',
+        },
+      }));
+      return;
+    }
+
+    setImportStates((prev) => ({
+      ...prev,
+      [item.id]: { status: 'importing' },
+    }));
+
+    try {
+      const { result } = await api.uploadScholarPdf(file, toScholarImportMetadata(item));
+      const isDup = result.status === 'duplicate';
+      setImportStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: 'imported',
+          paperId: result.paperId,
+          isDuplicate: isDup,
+          message: result.message,
+        },
+      }));
+      onPaperImported(result.paperId);
+      onNotify(
+        isDup
+          ? 'This PDF is already in your library'
+          : `Imported "${result.title || item.title}" with verified citation metadata`
+      );
+    } catch (err) {
+      setImportStates((prev) => ({
+        ...prev,
+        [item.id]: {
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Could not import the selected PDF',
+        },
+      }));
+    }
   }
 
   function openCollectionModal(item: ScholarSearchResult) {
@@ -221,6 +365,8 @@ export function GoogleScholarView({
     }
   }
 
+  const hasProxyConfigured = Boolean(toSafeHttpUrl(libraryProxyUrl || ''));
+
   return (
     <div className="max-w-5xl mx-auto px-8 py-8 space-y-6">
       {/* Header */}
@@ -230,19 +376,31 @@ export function GoogleScholarView({
             Scholar Paper Search
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Search academic literature, visit publisher or Google Scholar pages in your browser,
-            copy formatted citations, or save references into My Collections.
+            Import Open Access PDFs in one click, open paywalled papers via your university access,
+            or drop a downloaded PDF onto any result card to import it with verified citation metadata.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenManualUpload}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Upload className="w-3.5 h-3.5" />
-          Upload Downloaded PDF
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!hasProxyConfigured && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Building2 className="w-3.5 h-3.5" />
+              Set Library Proxy
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenManualUpload}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Upload PDF
+          </button>
+        </div>
       </div>
 
       {/* Search Form */}
@@ -310,15 +468,17 @@ export function GoogleScholarView({
           {searchError}
         </div>
       ) : !hasSearched ? (
-        <div className="py-16 px-6 text-center border border-slate-200 rounded-xl bg-white space-y-4">
+        <div className="py-14 px-6 text-center border border-slate-200 rounded-xl bg-white space-y-4">
           <GraduationCap className="w-10 h-10 text-slate-300 mx-auto" />
-          <div className="space-y-1 max-w-md mx-auto">
+          <div className="space-y-1.5 max-w-lg mx-auto">
             <h2 className="font-display text-base font-semibold text-slate-900">
-              Explore scholarly publications
+              Explore &amp; import scholarly publications
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Enter keywords, an author name, or a DOI above. Follow publisher or Google Scholar
-              links to download PDFs with your browser session, then upload them into Folio.
+              Open Access PDFs import directly with one click. For subscription journals (e.g. Rhodes
+              University Library access), open the paper in your browser session via{' '}
+              <strong>Library Access</strong> or <strong>Publisher Site</strong>, then drag and drop
+              the downloaded PDF directly onto its result card.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -347,9 +507,12 @@ export function GoogleScholarView({
         </div>
       ) : (
         <div className="space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-500">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
             <span className="tabular-nums">
               Showing {results.length} {results.length === 1 ? 'result' : 'results'}
+            </span>
+            <span>
+              Tip: Drag a downloaded PDF onto any result card to attach it with verified metadata
             </span>
           </div>
 
@@ -357,13 +520,41 @@ export function GoogleScholarView({
             {results.map((item) => {
               const safePublisherUrl = toSafeHttpUrl(item.landingUrl);
               const safeScholarUrl = toSafeHttpUrl(item.googleScholarUrl);
+              const safePdfUrl = toSafeHttpUrl(item.pdfUrl);
+              const proxiedAccessUrl = buildLibraryAccessUrl(
+                libraryProxyUrl,
+                safePublisherUrl || safePdfUrl || ''
+              );
+              const cardState = importStates[item.id] || { status: 'idle' };
+              const isDragTarget = dragOverId === item.id;
+
               const authorLine =
                 item.authors.length > 3
                   ? `${item.authors.slice(0, 3).join(', ')} et al.`
                   : item.authors.join(', ') || 'Unknown Author';
 
               return (
-                <article key={item.id} className="p-5 space-y-3">
+                <article
+                  key={item.id}
+                  onDragOver={(e) => {
+                    if (e.dataTransfer.types.includes('Files')) {
+                      e.preventDefault();
+                      setDragOverId(item.id);
+                    }
+                  }}
+                  onDragLeave={() => {
+                    setDragOverId((prev) => (prev === item.id ? null : prev));
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverId((prev) => (prev === item.id ? null : prev));
+                    const file = e.dataTransfer.files?.[0];
+                    void handleCardPdfFile(item, file);
+                  }}
+                  className={`p-5 space-y-3 transition-colors ${
+                    isDragTarget ? 'bg-blue-50/70 ring-2 ring-inset ring-blue-900' : ''
+                  }`}
+                >
                   <div className="space-y-1.5">
                     <h2 className="font-display text-base font-semibold text-slate-900 leading-snug">
                       {item.title}
@@ -419,8 +610,89 @@ export function GoogleScholarView({
                     </p>
                   )}
 
+                  {isDragTarget && (
+                    <div className="px-3 py-2 border border-dashed border-blue-900 rounded-lg bg-white text-xs font-medium text-blue-900">
+                      Drop PDF to import into Folio with this paper&apos;s citation metadata
+                    </div>
+                  )}
+
+                  {cardState.status === 'error' && cardState.message && (
+                    <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>{cardState.message}</span>
+                    </div>
+                  )}
+
+                  {/* Hidden file input for Attach PDF button */}
+                  <input
+                    ref={(el) => {
+                      fileInputRefs.current[item.id] = el;
+                    }}
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      void handleCardPdfFile(item, file);
+                    }}
+                  />
+
                   {/* Per-Result Action Bar */}
                   <div className="pt-1 flex flex-wrap items-center gap-2">
+                    {cardState.status === 'imported' && cardState.paperId ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenPaperById(cardState.paperId!)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        {cardState.isDuplicate ? 'Already in Library · Open' : 'Open in Library'}
+                      </button>
+                    ) : (
+                      safePdfUrl && (
+                        <button
+                          type="button"
+                          disabled={cardState.status === 'importing'}
+                          onClick={() => void handleDirectImport(item)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          {cardState.status === 'importing' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          {cardState.status === 'importing' ? 'Importing PDF...' : 'Import PDF'}
+                        </button>
+                      )
+                    )}
+
+                    {cardState.status !== 'imported' && (
+                      <button
+                        type="button"
+                        disabled={cardState.status === 'importing'}
+                        onClick={() => fileInputRefs.current[item.id]?.click()}
+                        title="Attach a PDF downloaded via your institutional library browser session"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <FileUp className="w-3.5 h-3.5" />
+                        Attach PDF
+                      </button>
+                    )}
+
+                    {proxiedAccessUrl && (
+                      <a
+                        href={proxiedAccessUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        <Building2 className="w-3.5 h-3.5" />
+                        Library Access
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+
                     {safePublisherUrl && (
                       <a
                         href={safePublisherUrl}
@@ -462,7 +734,7 @@ export function GoogleScholarView({
                     <button
                       type="button"
                       onClick={() => openCollectionModal(item)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap cursor-pointer"
                     >
                       <BookmarkPlus className="w-3.5 h-3.5" />
                       Add to Collection

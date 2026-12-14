@@ -26,6 +26,7 @@ import type {
   LibrarySettings,
   NamingPattern,
   NotificationItem,
+  NotificationPreferences,
   PaperComment,
   PaperRatingEntry,
   PaperRatingSummary,
@@ -40,6 +41,8 @@ import type {
   StudentAssignedPaper,
   StudentReadingActivitySummary,
   StudentSupervisionOverview,
+  SupervisionRecord,
+  SupervisionRelationship,
   SupervisorMilestone,
   SupervisorMilestoneCategory,
   SupervisorMilestoneStatus,
@@ -158,6 +161,7 @@ export const api = {
     folderStructure?: FolderStructure;
     namingPattern?: NamingPattern;
     reorganizeExisting?: boolean;
+    libraryProxyUrl?: string;
   }) =>
     apiRequest<UserPublic & { movedCount?: number }>('/auth/profile', {
       method: 'PATCH',
@@ -536,6 +540,13 @@ export const api = {
 
   getNotifications: () =>
     apiRequest<{ unreadCount: number; notifications: NotificationItem[] }>('/notifications'),
+  getNotificationPreferences: () =>
+    apiRequest<NotificationPreferences>('/notifications/preferences'),
+  updateNotificationPreferences: (data: Partial<NotificationPreferences>) =>
+    apiRequest<NotificationPreferences>('/notifications/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
   markNotificationsRead: (payload: { ids?: string[]; all?: boolean }) =>
     apiRequest<{ unreadCount: number; notifications: NotificationItem[] }>('/notifications/read', {
       method: 'POST',
@@ -692,6 +703,48 @@ export const api = {
     if (params.yearFrom) qs.set('yearFrom', String(params.yearFrom));
     if (params.oaOnly) qs.set('oaOnly', 'true');
     return apiRequest<{ results: ScholarSearchResult[] }>(`/scholar/search?${qs.toString()}`);
+  },
+  importScholarPdf: (payload: {
+    pdfUrl: string;
+    alternatePdfUrls?: string[];
+    metadata?: Partial<CitationSource> & { abstract?: string };
+    visibility?: PaperVisibility;
+  }) =>
+    apiRequest<{
+      result: {
+        status: 'ingested' | 'duplicate' | 'error';
+        paperId?: string;
+        title?: string;
+        filePath?: string;
+        message: string;
+      };
+    }>('/scholar/import-pdf', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uploadScholarPdf: (
+    file: File,
+    metadata?: Partial<CitationSource> & { abstract?: string },
+    visibility: PaperVisibility = 'private'
+  ) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('visibility', visibility);
+    if (metadata) {
+      fd.append('metadata', JSON.stringify(metadata));
+    }
+    return apiRequest<{
+      result: {
+        status: 'ingested' | 'duplicate' | 'error';
+        paperId?: string;
+        title?: string;
+        filePath?: string;
+        message: string;
+      };
+    }>('/scholar/upload-pdf', {
+      method: 'POST',
+      body: fd,
+    });
   },
 
   getTags: () => apiRequest<TagItem[]>('/tags'),
@@ -975,6 +1028,65 @@ export const api = {
     ),
   deleteSupervisorMilestone: (id: string) =>
     apiRequest<{ ok: boolean }>(`/supervisor/milestones/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  completeStudentDegree: (
+    studentId: string,
+    data: {
+      completedDate?: string;
+      thesisTitle?: string;
+      outcome?: string;
+      notes?: string;
+      enrollNextDegree?: boolean;
+      nextDegree?: AcademicDegree;
+      nextStartDate?: string;
+      nextCompletionDate?: string;
+      nextNotes?: string;
+    }
+  ) =>
+    apiRequest<{ student: SupervisorStudentRecord; record: SupervisionRecord }>(
+      `/supervisor/students/${encodeURIComponent(studentId)}/complete-degree`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+  enrollStudentDegree: (
+    studentId: string,
+    data: {
+      degree: AcademicDegree;
+      expectedStartDate?: string;
+      expectedCompletionDate?: string;
+      notes?: string;
+      primarySupervisorId?: string | null;
+      coSupervisorIds?: string[];
+    }
+  ) =>
+    apiRequest<SupervisorStudentRecord>(
+      `/supervisor/students/${encodeURIComponent(studentId)}/enroll-degree`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+  createSupervisionRecord: (data: {
+    studentDisplayName: string;
+    studentUsername?: string;
+    degree: AcademicDegree;
+    expectedStartDate?: string;
+    expectedCompletionDate?: string;
+    completedDate: string;
+    thesisTitle?: string;
+    outcome?: string;
+    notes?: string;
+    relationshipType?: SupervisionRelationship;
+  }) =>
+    apiRequest<{ record: SupervisionRecord }>('/supervisor/records', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  deleteSupervisionRecord: (recordId: string) =>
+    apiRequest<{ ok: boolean }>(`/supervisor/records/${encodeURIComponent(recordId)}`, {
       method: 'DELETE',
     }),
   getMySupervision: () => apiRequest<StudentSupervisionOverview>('/supervision/me'),

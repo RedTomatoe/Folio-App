@@ -8,6 +8,37 @@ function normalizeDoi(raw: string): string {
     .replace(/\s+/g, '');
 }
 
+function normalizeCandidatePdfUrl(raw: string | null | undefined, allowArxivAbs = false): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (allowArxivAbs && /(^|\.)arxiv\.org$/i.test(parsed.hostname)) {
+      const absMatch = parsed.pathname.match(/^\/abs\/([^/]+?)(?:\.pdf)?$/i);
+      if (absMatch) {
+        return `https://arxiv.org/pdf/${absMatch[1]}.pdf`;
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function dedupeUrls(urls: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of urls) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
 function buildGoogleScholarUrl(title: string, authors: string[], year: number | null): string {
   const firstAuthor = authors[0]?.split(/\s+/).pop() || '';
   const queryParts = [title, firstAuthor, year ? String(year) : ''].filter(Boolean);
@@ -118,6 +149,15 @@ async function queryOpenAlex(
           (doi ? `https://doi.org/${doi}` : '') ||
           w.id;
 
+        const oaUrl = w.open_access?.oa_url || '';
+        const looksLikePdfOrArxiv =
+          /\.pdf(\?|#|$)|\/pdf\b|arxiv\.org\/(abs|pdf)\//i.test(oaUrl);
+        const pdfCandidates = dedupeUrls([
+          normalizeCandidatePdfUrl(w.best_oa_location?.pdf_url, true),
+          normalizeCandidatePdfUrl(w.primary_location?.pdf_url, true),
+          looksLikePdfOrArxiv ? normalizeCandidatePdfUrl(oaUrl, true) : '',
+        ]);
+
         const title = stripHtmlTags(w.title || 'Untitled');
         return {
           id: `oa:${w.id}`,
@@ -132,9 +172,9 @@ async function queryOpenAlex(
           abstract: reconstructAbstractFromInvertedIndex(w.abstract_inverted_index),
           citedByCount: typeof w.cited_by_count === 'number' ? w.cited_by_count : 0,
           landingUrl,
-          pdfUrl: '',
-          alternatePdfUrls: [],
-          isOpenAccess: Boolean(w.open_access?.is_oa),
+          pdfUrl: pdfCandidates[0] || '',
+          alternatePdfUrls: pdfCandidates.slice(1),
+          isOpenAccess: Boolean(w.open_access?.is_oa) || pdfCandidates.length > 0,
           source: 'openalex',
           googleScholarUrl: buildGoogleScholarUrl(title, authors, year),
         };
@@ -158,6 +198,7 @@ interface CrossrefItem {
   URL?: string;
   'is-referenced-by-count'?: number;
   issued?: { 'date-parts'?: number[][] };
+  link?: Array<{ URL?: string; 'content-type'?: string; 'intended-application'?: string }>;
 }
 
 async function queryCrossref(
@@ -199,6 +240,16 @@ async function queryCrossref(
         const year = item.issued?.['date-parts']?.[0]?.[0] ?? null;
         const venue = item['container-title']?.[0] || '';
 
+        const pdfCandidates = dedupeUrls(
+          (item.link || [])
+            .filter(
+              (l) =>
+                (l['content-type'] || '').toLowerCase().includes('pdf') ||
+                /\.pdf(\?|#|$)/i.test(l.URL || '')
+            )
+            .map((l) => normalizeCandidatePdfUrl(l.URL, true))
+        );
+
         return {
           id: `cr:${doi || crypto.randomUUID()}`,
           title,
@@ -215,9 +266,9 @@ async function queryCrossref(
               ? item['is-referenced-by-count']
               : 0,
           landingUrl: item.URL || (doi ? `https://doi.org/${doi}` : ''),
-          pdfUrl: '',
-          alternatePdfUrls: [],
-          isOpenAccess: false,
+          pdfUrl: pdfCandidates[0] || '',
+          alternatePdfUrls: pdfCandidates.slice(1),
+          isOpenAccess: pdfCandidates.length > 0,
           source: 'crossref',
           googleScholarUrl: buildGoogleScholarUrl(
             title,
@@ -260,6 +311,13 @@ export async function searchScholarlyPapers(
       continue;
     }
 
+    const mergedPdfCandidates = dedupeUrls([
+      existing.pdfUrl,
+      ...existing.alternatePdfUrls,
+      item.pdfUrl,
+      ...item.alternatePdfUrls,
+    ]);
+
     byKey.set(key, {
       ...existing,
       volume: existing.volume || item.volume,
@@ -270,7 +328,9 @@ export async function searchScholarlyPapers(
       doi: existing.doi || item.doi,
       citedByCount: Math.max(existing.citedByCount, item.citedByCount),
       landingUrl: existing.landingUrl || item.landingUrl,
-      isOpenAccess: existing.isOpenAccess || item.isOpenAccess,
+      pdfUrl: mergedPdfCandidates[0] || '',
+      alternatePdfUrls: mergedPdfCandidates.slice(1),
+      isOpenAccess: existing.isOpenAccess || item.isOpenAccess || mergedPdfCandidates.length > 0,
     });
   }
 

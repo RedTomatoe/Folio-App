@@ -81,6 +81,7 @@ db.exec(`
     naming_pattern TEXT NOT NULL DEFAULT 'author_year_title',
     encrypted_gemini_key TEXT NOT NULL DEFAULT '',
     gemini_key_hint TEXT NOT NULL DEFAULT '',
+    library_proxy_url TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
 
@@ -425,6 +426,8 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS student_profiles (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     degree TEXT NOT NULL DEFAULT 'Doctorate' CHECK(degree IN ('Honours', 'Masters', 'Doctorate', 'Postdoc')),
+    degree_status TEXT NOT NULL DEFAULT 'active' CHECK(degree_status IN ('active', 'completed')),
+    completed_at TEXT NOT NULL DEFAULT '',
     expected_start_date TEXT NOT NULL DEFAULT '',
     expected_completion_date TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
@@ -464,6 +467,52 @@ db.exec(`
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS supervision_records (
+    id TEXT PRIMARY KEY,
+    student_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    student_username TEXT NOT NULL,
+    student_display_name TEXT NOT NULL,
+    degree TEXT NOT NULL CHECK(degree IN ('Honours', 'Masters', 'Doctorate', 'Postdoc')),
+    expected_start_date TEXT NOT NULL DEFAULT '',
+    expected_completion_date TEXT NOT NULL DEFAULT '',
+    completed_date TEXT NOT NULL,
+    thesis_title TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT 'Completed',
+    notes TEXT NOT NULL DEFAULT '',
+    next_degree TEXT NOT NULL DEFAULT '',
+    recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS supervision_record_members (
+    record_id TEXT NOT NULL REFERENCES supervision_records(id) ON DELETE CASCADE,
+    supervisor_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    supervisor_username TEXT NOT NULL,
+    supervisor_display_name TEXT NOT NULL,
+    relationship_type TEXT NOT NULL CHECK(relationship_type IN ('primary', 'co_supervisor')),
+    PRIMARY KEY (record_id, supervisor_username)
+  );
+
+  CREATE TABLE IF NOT EXISTS notification_preferences (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    notify_on_deadline_created INTEGER NOT NULL DEFAULT 1,
+    notify_on_deadline_completed INTEGER NOT NULL DEFAULT 1,
+    notify_upcoming_deadlines INTEGER NOT NULL DEFAULT 1,
+    reminder_days_before INTEGER NOT NULL DEFAULT 3,
+    notify_overdue_deadlines INTEGER NOT NULL DEFAULT 1,
+    include_self_created INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS milestone_reminder_dispatches (
+    milestone_id TEXT NOT NULL REFERENCES supervisor_milestones(id) ON DELETE CASCADE,
+    recipient_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    stage TEXT NOT NULL CHECK(stage IN ('upcoming', 'overdue')),
+    due_date_snapshot TEXT NOT NULL,
+    dispatched_at TEXT NOT NULL,
+    PRIMARY KEY (milestone_id, recipient_user_id, stage, due_date_snapshot)
+  );
 `);
 
 function ensureColumn(table: string, column: string, definition: string): void {
@@ -482,6 +531,13 @@ ensureColumn('users', 'folder_structure', "TEXT NOT NULL DEFAULT 'flat_author_ye
 ensureColumn('users', 'naming_pattern', "TEXT NOT NULL DEFAULT 'author_year_title'");
 ensureColumn('users', 'encrypted_gemini_key', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('users', 'gemini_key_hint', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('users', 'library_proxy_url', "TEXT NOT NULL DEFAULT ''");
+ensureColumn(
+  'student_profiles',
+  'degree_status',
+  "TEXT NOT NULL DEFAULT 'active' CHECK(degree_status IN ('active', 'completed'))"
+);
+ensureColumn('student_profiles', 'completed_at', "TEXT NOT NULL DEFAULT ''");
 
 // Migrate legacy users CHECK constraint so 'supervisor' role is allowed
 const usersTableDef = db
@@ -509,18 +565,19 @@ if (usersTableDef?.sql && !usersTableDef.sql.includes("'supervisor'")) {
           naming_pattern TEXT NOT NULL DEFAULT 'author_year_title',
           encrypted_gemini_key TEXT NOT NULL DEFAULT '',
           gemini_key_hint TEXT NOT NULL DEFAULT '',
+          library_proxy_url TEXT NOT NULL DEFAULT '',
           created_at TEXT NOT NULL
         );
 
         INSERT INTO users_migrated (
           id, username, display_name, email, password_hash, recovery_code_hash,
           role, is_active, avatar_id, default_citation_template_id, default_collection,
-          folder_structure, naming_pattern, encrypted_gemini_key, gemini_key_hint, created_at
+          folder_structure, naming_pattern, encrypted_gemini_key, gemini_key_hint, library_proxy_url, created_at
         )
         SELECT
           id, username, display_name, email, password_hash, recovery_code_hash,
           role, is_active, avatar_id, default_citation_template_id, default_collection,
-          folder_structure, naming_pattern, encrypted_gemini_key, gemini_key_hint, created_at
+          folder_structure, naming_pattern, encrypted_gemini_key, gemini_key_hint, COALESCE(library_proxy_url, ''), created_at
         FROM users;
 
         DROP TABLE users;
@@ -692,6 +749,12 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_supervisor_milestones_student_due
   ON supervisor_milestones(student_user_id, due_date);
+
+  CREATE INDEX IF NOT EXISTS idx_supervision_records_completed
+  ON supervision_records(completed_date DESC, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_supervision_record_members_sup
+  ON supervision_record_members(supervisor_user_id, relationship_type);
 `);
 
 const defaultSettings: Record<string, string> = {
@@ -1019,10 +1082,10 @@ for (const b of defaultBadges) {
   );
 }
 
-export const USER_PUBLIC_SELECT = `id, username, display_name, email, role, is_active, avatar_id, default_citation_template_id, default_collection, folder_structure, naming_pattern, gemini_key_hint, CASE WHEN encrypted_gemini_key != '' THEN 1 ELSE 0 END AS gemini_configured, created_at`;
+export const USER_PUBLIC_SELECT = `id, username, display_name, email, role, is_active, avatar_id, default_citation_template_id, default_collection, folder_structure, naming_pattern, gemini_key_hint, CASE WHEN encrypted_gemini_key != '' THEN 1 ELSE 0 END AS gemini_configured, library_proxy_url, created_at`;
 
 export function userPublicColumns(alias: string): string {
-  return `${alias}.id, ${alias}.username, ${alias}.display_name, ${alias}.email, ${alias}.role, ${alias}.is_active, ${alias}.avatar_id, ${alias}.default_citation_template_id, ${alias}.default_collection, ${alias}.folder_structure, ${alias}.naming_pattern, ${alias}.gemini_key_hint, CASE WHEN ${alias}.encrypted_gemini_key != '' THEN 1 ELSE 0 END AS gemini_configured, ${alias}.created_at`;
+  return `${alias}.id, ${alias}.username, ${alias}.display_name, ${alias}.email, ${alias}.role, ${alias}.is_active, ${alias}.avatar_id, ${alias}.default_citation_template_id, ${alias}.default_collection, ${alias}.folder_structure, ${alias}.naming_pattern, ${alias}.gemini_key_hint, CASE WHEN ${alias}.encrypted_gemini_key != '' THEN 1 ELSE 0 END AS gemini_configured, ${alias}.library_proxy_url, ${alias}.created_at`;
 }
 
 export interface RawUserRow {
@@ -1039,6 +1102,7 @@ export interface RawUserRow {
   naming_pattern?: string | null;
   gemini_configured?: number | boolean | null;
   gemini_key_hint?: string | null;
+  library_proxy_url?: string | null;
   created_at: string;
   paper_count?: number;
 }
@@ -1060,6 +1124,7 @@ export function mapUserRowToPublic(row: RawUserRow): UserPublic {
     namingPattern: normalizeNamingPattern(row.naming_pattern),
     geminiConfigured: Boolean(row.gemini_configured),
     geminiKeyHint: row.gemini_key_hint || '',
+    libraryProxyUrl: row.library_proxy_url || '',
   };
 }
 

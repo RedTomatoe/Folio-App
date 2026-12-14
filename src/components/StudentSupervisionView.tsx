@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
+  Bell,
   BookCheck,
   BookOpen,
   Calendar,
@@ -10,9 +12,14 @@ import {
   Users,
 } from 'lucide-react';
 import { AcademicAvatar } from './AcademicAvatar.tsx';
+import {
+  DeadlineNotificationSettingsPanel,
+  DegreeTimelineBar,
+} from './SupervisionShared.tsx';
 import { api } from '../lib/api.ts';
 import { formatAuthorsSummary } from '../lib/citationFormatter.ts';
 import type {
+  NotificationPreferences,
   StudentSupervisionOverview,
   SupervisorMilestone,
   SupervisorMilestoneCategory,
@@ -21,6 +28,7 @@ import type {
 interface StudentSupervisionViewProps {
   onOpenPaperById: (paperId: string) => void;
   onToggleReadById: (paperId: string, currentlyRead: boolean) => Promise<void>;
+  onNotificationsChanged?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -36,24 +44,27 @@ const CATEGORY_LABELS: Record<SupervisorMilestoneCategory, string> = {
 export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
   onOpenPaperById,
   onToggleReadById,
+  onNotificationsChanged,
   onNotify,
 }) => {
   const [data, setData] = useState<StudentSupervisionOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [togglingPaperId, setTogglingPaperId] = useState<string | null>(null);
   const [togglingMilestoneId, setTogglingMilestoneId] = useState<string | null>(null);
+  const [showNotifSettings, setShowNotifSettings] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const res = await api.getMySupervision();
       setData(res);
+      onNotificationsChanged?.();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to load supervision overview');
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, [onNotificationsChanged, onNotify]);
 
   useEffect(() => {
     void loadData();
@@ -84,11 +95,23 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
             }
           : prev
       );
+      onNotificationsChanged?.();
       onNotify(nextStatus === 'completed' ? `Completed "${m.title}"` : `Reopened "${m.title}"`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not update deadline status');
     } finally {
       setTogglingMilestoneId(null);
+    }
+  }
+
+  async function handleSaveNotificationPreferences(patch: Partial<NotificationPreferences>) {
+    try {
+      const updated = await api.updateNotificationPreferences(patch);
+      setData((prev) => (prev ? { ...prev, notificationPreferences: updated } : prev));
+      onNotificationsChanged?.();
+      onNotify('Saved deadline notification preferences');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not save notification preferences');
     }
   }
 
@@ -114,47 +137,82 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
     <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50 p-6">
       <div className="max-w-4xl mx-auto space-y-6">
         {/* Degree & Timeline Header */}
-        <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-900">
-              <GraduationCap className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="font-display text-lg font-semibold text-slate-900">
-                My Supervision &amp; Milestones
-              </h1>
-              <div className="text-xs text-slate-600 mt-0.5 flex flex-wrap items-center gap-2">
-                <span className="font-medium text-blue-900">{data.profile.degree}</span>
-                {(data.profile.expectedStartDate || data.profile.expectedCompletionDate) && (
-                  <>
-                    <span className="text-slate-300" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      {data.profile.expectedStartDate || '—'} →{' '}
-                      {data.profile.expectedCompletionDate || '—'}
-                    </span>
-                  </>
-                )}
+        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-900">
+                <GraduationCap className="w-5 h-5" />
               </div>
+              <div>
+                <h1 className="font-display text-lg font-semibold text-slate-900">
+                  My Supervision &amp; Milestones
+                </h1>
+                <div className="text-xs text-slate-600 mt-0.5 flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-blue-900">{data.profile.degree}</span>
+                  <span className="text-slate-300" aria-hidden="true">
+                    ·
+                  </span>
+                  <span
+                    className={
+                      data.profile.degreeStatus === 'completed'
+                        ? 'font-medium text-emerald-700'
+                        : 'text-slate-600'
+                    }
+                  >
+                    {data.profile.degreeStatus === 'completed' ? 'Completed' : 'In Progress'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-5 text-xs tabular-nums">
+              <div className="text-right">
+                <div className="text-[11px] text-slate-500">Read This Year</div>
+                <div className="text-base font-semibold font-mono text-slate-900">
+                  {data.readingActivity.papersReadThisYear}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-[11px] text-slate-500">Assigned Read</div>
+                <div className="text-base font-semibold font-mono text-slate-900">
+                  {data.readingActivity.assignedReadCount} / {data.readingActivity.assignedTotal}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNotifSettings((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 cursor-pointer ${
+                  showNotifSettings
+                    ? 'bg-blue-900 text-white border-blue-900'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5" />
+                Notification Settings
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-4 text-xs tabular-nums">
-            <div className="text-right">
-              <div className="text-[11px] text-slate-500">Read This Year</div>
-              <div className="text-base font-semibold font-mono text-slate-900">
-                {data.readingActivity.papersReadThisYear}
-              </div>
+          <div className="pt-3 border-t border-slate-100">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+              Degree Timeline Progress
             </div>
-            <div className="text-right">
-              <div className="text-[11px] text-slate-500">Assigned Read</div>
-              <div className="text-base font-semibold font-mono text-slate-900">
-                {data.readingActivity.assignedReadCount} / {data.readingActivity.assignedTotal}
-              </div>
-            </div>
+            <DegreeTimelineBar
+              startDate={data.profile.expectedStartDate}
+              completionDate={data.profile.expectedCompletionDate}
+              degreeStatus={data.profile.degreeStatus}
+              completedAt={data.profile.completedAt}
+            />
           </div>
         </section>
+
+        {showNotifSettings && (
+          <DeadlineNotificationSettingsPanel
+            preferences={data.notificationPreferences}
+            isSupervisor={false}
+            onSave={handleSaveNotificationPreferences}
+          />
+        )}
 
         {/* Supervision Team */}
         <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
@@ -247,8 +305,11 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
                   >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[11px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                           {CATEGORY_LABELS[m.category] || m.category}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">
+                          ·
                         </span>
                         <span
                           className={`text-xs font-semibold ${
@@ -260,10 +321,15 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
                           {m.title}
                         </span>
                         {isOverdue && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
-                            <AlertTriangle className="w-3 h-3" />
-                            Overdue
-                          </span>
+                          <>
+                            <span className="text-slate-300" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                              <AlertTriangle className="w-3 h-3" />
+                              Overdue
+                            </span>
+                          </>
                         )}
                       </div>
 
@@ -376,6 +442,42 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
             </div>
           )}
         </section>
+
+        {/* Completed Degrees History */}
+        {data.completedDegrees.length > 0 && (
+          <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h2 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <Award className="w-4 h-4 text-emerald-700" />
+              Completed Degrees History
+            </h2>
+            <div className="divide-y divide-slate-100">
+              {data.completedDegrees.map((rec) => (
+                <div key={rec.id} className="py-3 space-y-1 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900">
+                      {rec.degree}
+                      {rec.thesisTitle ? ` — ${rec.thesisTitle}` : ''}
+                    </div>
+                    <span className="font-mono tabular-nums text-emerald-700 font-medium">
+                      {rec.outcome || 'Completed'} · {rec.completedDate}
+                    </span>
+                  </div>
+                  <div className="text-[11.5px] text-slate-500">
+                    {rec.expectedStartDate ? `Started ${rec.expectedStartDate} · ` : ''}
+                    Supervisors:{' '}
+                    {rec.supervisors
+                      .map(
+                        (s) =>
+                          `${s.supervisorDisplayName} (${s.relationshipType === 'primary' ? 'Primary' : 'Co'})`
+                      )
+                      .join(', ')}
+                  </div>
+                  {rec.notes && <p className="text-slate-600">{rec.notes}</p>}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
       </div>
     </div>
   );
