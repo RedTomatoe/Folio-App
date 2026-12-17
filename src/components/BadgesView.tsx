@@ -309,7 +309,7 @@ export function BadgesView({ currentUser, onNotify }: BadgesViewProps) {
   );
 
   return (
-    <div className="max-w-5xl mx-auto px-8 py-8 space-y-6">
+    <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">

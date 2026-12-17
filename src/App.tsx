@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AtSign,
+  Award,
   BookCheck,
   Bookmark,
   BookmarkPlus,
@@ -21,9 +22,11 @@ import {
   Filter,
   FolderPlus,
   FolderSync,
+  GraduationCap,
   KeyRound,
   LogOut,
   Mail,
+  Menu,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -31,13 +34,16 @@ import {
   Pin,
   Plus,
   RotateCcw,
+  Rss,
   Search,
   Share2,
+  SlidersHorizontal,
   Star,
   Tag,
   Trash2,
   Upload,
   User as UserIcon,
+  Users,
   X,
 } from 'lucide-react';
 import { AcademicAvatar } from './components/AcademicAvatar.tsx';
@@ -199,6 +205,10 @@ export default function App() {
   } | null>(null);
   const [readerExpanded, setReaderExpanded] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobilePaperPane, setMobilePaperPane] = useState<'reader' | 'inspector'>('reader');
+  const [discoverMenuOpen, setDiscoverMenuOpen] = useState(false);
   const [requestedTab, setRequestedTab] = useState<{
     tab: 'metadata' | 'notes' | 'ratings' | 'sharing' | 'cite';
     nonce: number;
@@ -541,6 +551,7 @@ export default function App() {
     setPendingQuote(null);
     setPdfFocusLocation(null);
     setReaderExpanded(false);
+    setMobilePaperPane('reader');
     const returnTo = readerReturnRef.current;
     readerReturnRef.current = null;
     if (returnTo) {
@@ -559,6 +570,7 @@ export default function App() {
     setPendingQuote(null);
     setPdfFocusLocation(null);
     setReaderExpanded(false);
+    setMobilePaperPane('reader');
     setRequestedTab({ tab: 'metadata', nonce: Date.now() });
     try {
       const detail = await api.getPaper(paper.id);
@@ -581,6 +593,7 @@ export default function App() {
     setPendingQuote(null);
     setPdfFocusLocation(null);
     setReaderExpanded(false);
+    setMobilePaperPane('reader');
     setRequestedTab({ tab: 'metadata', nonce: Date.now() });
     try {
       const detail = await api.getPaper(paperId);
@@ -799,6 +812,9 @@ export default function App() {
     setUnreadCount(0);
     setNotificationsOpen(false);
     setProfileMenuOpen(false);
+    setDiscoverMenuOpen(false);
+    setMobileNavOpen(false);
+    setMobileSidebarOpen(false);
     setNavView('library');
   }
 
@@ -1328,31 +1344,65 @@ export default function App() {
   const visibleSelectedPapers = papers.filter((p) => selectedPaperIds.has(p.id));
   const groupUnreadCount = groups.reduce((acc, g) => acc + g.unreadCount, 0);
   const totalMessagesUnread = messageUnreadCount + groupUnreadCount;
+  const isDiscoverActive = navView === 'scholar' || navView === 'feeds';
+  const activeFilterCount =
+    (selectedYear ? 1 : 0) +
+    (selectedTag ? 1 : 0) +
+    (readFilter !== 'all' ? 1 : 0) +
+    (minRating !== '' ? 1 : 0) +
+    (reviewFilter !== 'all' ? 1 : 0);
+
+  function navigateTo(view: NavView) {
+    setNavView(view);
+    setDiscoverMenuOpen(false);
+    setProfileMenuOpen(false);
+    setMobileNavOpen(false);
+    setMobileSidebarOpen(false);
+    if (view === 'messages') {
+      void loadMessages();
+      void loadGroups();
+    }
+  }
 
   return (
-    <div className="h-screen flex flex-col bg-white text-slate-900 overflow-hidden">
-      {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="h-14 px-6 border-b border-slate-200 bg-white flex items-center justify-between gap-8 shrink-0">
-        {/* Zone 1: Single text element wordmark */}
-        <button
-          type="button"
-          onClick={() => {
-            setNavView('library');
-            setSelectedCitationCollectionId(null);
-            setSelectedPaper(null);
-            readerReturnRef.current = null;
-          }}
-          className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          Folio
-        </button>
-
-        {/* Zone 2: Clean single-line text navigation links */}
-        <nav className="flex items-center gap-6 text-sm font-medium text-slate-600 overflow-x-auto">
+    <div className="h-[100dvh] flex flex-col bg-white text-slate-900 overflow-hidden">
+      {/* Top Bar Contract: 3 zones */}
+      <header className="h-14 px-3 sm:px-6 border-b border-slate-200 bg-white flex items-center justify-between gap-3 lg:gap-8 shrink-0 relative z-30">
+        {/* Zone 1: Mobile Menu Trigger + Wordmark */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => setNavView('library')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+            aria-label="Open navigation menu"
+            onClick={() => {
+              setMobileNavOpen((v) => !v);
+              setProfileMenuOpen(false);
+              setDiscoverMenuOpen(false);
+            }}
+            className="lg:hidden min-w-[44px] min-h-[44px] -ml-1.5 inline-flex items-center justify-center text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+          >
+            {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              navigateTo('library');
+              setSelectedCitationCollectionId(null);
+              setSelectedPaper(null);
+              readerReturnRef.current = null;
+            }}
+            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Folio
+          </button>
+        </div>
+
+        {/* Zone 2: Organized Desktop Navigation */}
+        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600">
+          <button
+            type="button"
+            onClick={() => navigateTo('library')}
+            className={`min-h-[40px] inline-flex items-center whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
               navView === 'library'
                 ? 'border-blue-900 text-slate-900'
                 : 'border-transparent hover:text-slate-900'
@@ -1360,21 +1410,81 @@ export default function App() {
           >
             Library
           </button>
+
+          {/* Discover Dropdown (Scholar + Journal Feeds) */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setDiscoverMenuOpen((v) => !v);
+                setProfileMenuOpen(false);
+              }}
+              className={`min-h-[40px] inline-flex items-center gap-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+                isDiscoverActive
+                  ? 'border-blue-900 text-slate-900'
+                  : 'border-transparent hover:text-slate-900'
+              }`}
+            >
+              <span>
+                {navView === 'scholar'
+                  ? 'Scholar'
+                  : navView === 'feeds'
+                    ? 'Feeds'
+                    : 'Discover'}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            </button>
+
+            {discoverMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setDiscoverMenuOpen(false)}
+                />
+                <div className="absolute left-0 top-11 z-40 w-60 bg-white border border-slate-200 rounded-xl shadow-lg p-1.5 space-y-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('scholar')}
+                    className={`w-full flex items-start gap-2.5 px-3 py-2.5 text-left rounded-lg transition-colors cursor-pointer ${
+                      navView === 'scholar'
+                        ? 'bg-blue-50 text-blue-900 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <GraduationCap className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <div>Scholar Search</div>
+                      <div className="text-[11px] font-normal text-slate-500">
+                        Search papers &amp; import Open Access PDFs
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('feeds')}
+                    className={`w-full flex items-start gap-2.5 px-3 py-2.5 text-left rounded-lg transition-colors cursor-pointer ${
+                      navView === 'feeds'
+                        ? 'bg-blue-50 text-blue-900 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Rss className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div>
+                      <div>Journal RSS Feeds</div>
+                      <div className="text-[11px] font-normal text-slate-500">
+                        Follow journals &amp; preprints
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() => setNavView('scholar')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
-              navView === 'scholar'
-                ? 'border-blue-900 text-slate-900'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            Scholar
-          </button>
-          <button
-            type="button"
-            onClick={() => setNavView('citations')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+            onClick={() => navigateTo('citations')}
+            className={`min-h-[40px] inline-flex items-center whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
               navView === 'citations'
                 ? 'border-blue-900 text-slate-900'
                 : 'border-transparent hover:text-slate-900'
@@ -1382,25 +1492,11 @@ export default function App() {
           >
             Citations
           </button>
+
           <button
             type="button"
-            onClick={() => setNavView('feeds')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
-              navView === 'feeds'
-                ? 'border-blue-900 text-slate-900'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            Feeds
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setNavView('messages');
-              void loadMessages();
-              void loadGroups();
-            }}
-            className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+            onClick={() => navigateTo('messages')}
+            className={`min-h-[40px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
               navView === 'messages'
                 ? 'border-blue-900 text-slate-900'
                 : 'border-transparent hover:text-slate-900'
@@ -1413,22 +1509,12 @@ export default function App() {
               </span>
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => setNavView('badges')}
-            className={`py-1 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
-              navView === 'badges'
-                ? 'border-blue-900 text-slate-900'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            <span>Badges</span>
-          </button>
+
           {(currentUser.role === 'supervisor' || currentUser.role === 'admin') && (
             <button
               type="button"
-              onClick={() => setNavView('supervisor')}
-              className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              onClick={() => navigateTo('supervisor')}
+              className={`min-h-[40px] inline-flex items-center whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
                 navView === 'supervisor'
                   ? 'border-blue-900 text-slate-900'
                   : 'border-transparent hover:text-slate-900'
@@ -1440,8 +1526,8 @@ export default function App() {
           {currentUser.role === 'member' && (
             <button
               type="button"
-              onClick={() => setNavView('supervision')}
-              className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              onClick={() => navigateTo('supervision')}
+              className={`min-h-[40px] inline-flex items-center whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
                 navView === 'supervision'
                   ? 'border-blue-900 text-slate-900'
                   : 'border-transparent hover:text-slate-900'
@@ -1450,69 +1536,39 @@ export default function App() {
               My Supervision
             </button>
           )}
-          {currentUser.role === 'admin' && (
-            <button
-              type="button"
-              onClick={() => setNavView('users')}
-              className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
-                navView === 'users'
-                  ? 'border-blue-900 text-slate-900'
-                  : 'border-transparent hover:text-slate-900'
-              }`}
-            >
-              Users
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setNavView('settings')}
-            className={`py-1 whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
-              navView === 'settings'
-                ? 'border-blue-900 text-slate-900'
-                : 'border-transparent hover:text-slate-900'
-            }`}
-          >
-            Settings
-          </button>
         </nav>
 
-        {/* Zone 3: Upload action + Top-Right Profile & Sign Out */}
-        <div className="flex items-center gap-3 shrink-0 relative">
+        {/* Zone 3: Upload CTA + Profile & Account Menu */}
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0 relative">
           <button
             type="button"
             onClick={() => setShowUploadModal(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 min-h-[40px] text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            Upload PDF
+            <span className="hidden sm:inline">Upload PDF</span>
+            <span className="sm:hidden">Upload</span>
           </button>
 
-          <div className="h-5 w-px bg-slate-200" aria-hidden="true" />
+          <div className="hidden sm:block h-5 w-px bg-slate-200" aria-hidden="true" />
 
-          <div className="relative flex items-center gap-1.5 shrink-0">
+          <div className="relative flex items-center shrink-0">
             <button
               type="button"
-              onClick={() => setProfileMenuOpen((v) => !v)}
-              className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => {
+                setProfileMenuOpen((v) => !v);
+                setDiscoverMenuOpen(false);
+              }}
+              className="inline-flex items-center gap-2 px-2 sm:px-2.5 py-1.5 min-h-[40px] text-xs text-slate-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <AcademicAvatar avatarId={currentUser.avatarId} size="xs" />
-              <span className="font-medium text-slate-900 max-w-[140px] truncate">
+              <span className="hidden sm:inline font-medium text-slate-900 max-w-[140px] truncate">
                 {currentUser.displayName}
               </span>
-              <span className="hidden md:inline font-mono text-slate-400">
+              <span className="hidden xl:inline font-mono text-slate-400">
                 @{currentUser.username}
               </span>
               <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleSignOut}
-              title="Sign out"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Sign Out</span>
             </button>
 
             {profileMenuOpen && (
@@ -1521,7 +1577,7 @@ export default function App() {
                   className="fixed inset-0 z-30"
                   onClick={() => setProfileMenuOpen(false)}
                 />
-                <div className="absolute right-0 top-11 z-40 w-64 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">
+                <div className="absolute right-0 top-12 z-40 w-64 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center gap-3">
                     <AcademicAvatar avatarId={currentUser.avatarId} size="sm" />
                     <div className="min-w-0">
@@ -1546,15 +1602,43 @@ export default function App() {
                   <div className="p-1.5 space-y-0.5 text-xs">
                     <button
                       type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        setNavView('settings');
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-left text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
+                      onClick={() => navigateTo('badges')}
+                      className={`w-full flex items-center gap-2 px-3 py-2 text-left rounded-md cursor-pointer ${
+                        navView === 'badges'
+                          ? 'bg-blue-50 text-blue-900 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Award className="w-3.5 h-3.5 text-slate-500" />
+                      Reading Progress &amp; Badges
+                    </button>
+                    {currentUser.role === 'admin' && (
+                      <button
+                        type="button"
+                        onClick={() => navigateTo('users')}
+                        className={`w-full flex items-center gap-2 px-3 py-2 text-left rounded-md cursor-pointer ${
+                          navView === 'users'
+                            ? 'bg-blue-50 text-blue-900 font-semibold'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Users className="w-3.5 h-3.5 text-slate-500" />
+                        Users &amp; Access
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => navigateTo('settings')}
+                      className={`w-full flex items-center gap-2 px-3 py-2 text-left rounded-md cursor-pointer ${
+                        navView === 'settings'
+                          ? 'bg-blue-50 text-blue-900 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
                     >
                       <KeyRound className="w-3.5 h-3.5 text-slate-500" />
-                      Profile, Drive & Security
+                      Profile, Drive &amp; Settings
                     </button>
+                    <div className="my-1 border-t border-slate-100" />
                     <button
                       type="button"
                       onClick={handleSignOut}
@@ -1571,12 +1655,210 @@ export default function App() {
         </div>
       </header>
 
+      {/* Mobile & Tablet Navigation Drawer */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-40 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-slate-900/40"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <nav
+            aria-label="Mobile navigation"
+            className="relative z-10 w-72 max-w-[85vw] bg-white border-r border-slate-200 h-full flex flex-col overflow-y-auto shadow-xl"
+          >
+            <div className="px-4 h-14 border-b border-slate-200 flex items-center justify-between shrink-0">
+              <span className="font-display text-base font-bold text-slate-900">Folio</span>
+              <button
+                type="button"
+                aria-label="Close navigation menu"
+                onClick={() => setMobileNavOpen(false)}
+                className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 space-y-5 flex-1">
+              <div className="space-y-1">
+                <div className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                  Research Workspace
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('library')}
+                  className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'library'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  Library
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('scholar')}
+                  className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'scholar'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <GraduationCap className="w-4 h-4 shrink-0" />
+                  Scholar Search
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('feeds')}
+                  className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'feeds'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <Rss className="w-4 h-4 shrink-0" />
+                  Journal RSS Feeds
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('citations')}
+                  className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'citations'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <Bookmark className="w-4 h-4 shrink-0" />
+                  Citations &amp; Collections
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('messages')}
+                  className={`w-full min-h-[44px] flex items-center justify-between px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'messages'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <Mail className="w-4 h-4 shrink-0" />
+                    Messages &amp; Groups
+                  </span>
+                  {totalMessagesUnread > 0 && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono font-semibold tabular-nums rounded bg-blue-900 text-white">
+                      {totalMessagesUnread}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              <div className="space-y-1 pt-2 border-t border-slate-100">
+                <div className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                  Supervision &amp; Progress
+                </div>
+                {(currentUser.role === 'supervisor' || currentUser.role === 'admin') && (
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('supervisor')}
+                    className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                      navView === 'supervisor'
+                        ? 'bg-blue-50 text-blue-900 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <GraduationCap className="w-4 h-4 shrink-0" />
+                    Supervisor Workspace
+                  </button>
+                )}
+                {currentUser.role === 'member' && (
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('supervision')}
+                    className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                      navView === 'supervision'
+                        ? 'bg-blue-50 text-blue-900 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <GraduationCap className="w-4 h-4 shrink-0" />
+                    My Supervision
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => navigateTo('badges')}
+                  className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'badges'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <Award className="w-4 h-4 shrink-0" />
+                  Reading Progress &amp; Badges
+                </button>
+              </div>
+
+              <div className="space-y-1 pt-2 border-t border-slate-100">
+                <div className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                  Account &amp; Admin
+                </div>
+                {currentUser.role === 'admin' && (
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('users')}
+                    className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                      navView === 'users'
+                        ? 'bg-blue-50 text-blue-900 font-semibold'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 shrink-0" />
+                    Users &amp; Access
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => navigateTo('settings')}
+                  className={`w-full min-h-[44px] flex items-center gap-2.5 px-3 rounded-lg text-sm font-medium cursor-pointer ${
+                    navView === 'settings'
+                      ? 'bg-blue-50 text-blue-900 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <KeyRound className="w-4 h-4 shrink-0" />
+                  Profile, Drive &amp; Settings
+                </button>
+              </div>
+            </div>
+
+            <div className="p-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900 truncate">
+                  {currentUser.displayName}
+                </div>
+                <div className="text-[11px] font-mono text-slate-500 truncate">
+                  @{currentUser.username} · {APP_VERSION}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-red-700 hover:bg-red-100 rounded-lg cursor-pointer shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            </div>
+          </nav>
+        </div>
+      )}
+
       {/* Main Content Area */}
       {navView === 'library' && (
-        <div className="flex-1 flex min-h-0">
-          {/* Left Facet Sidebar */}
+        <div className="flex-1 flex min-h-0 relative">
+          {/* Left Facet Sidebar (Desktop collapsed rail) */}
           {!readerExpanded && sidebarCollapsed && (
-            <div className="w-11 bg-slate-50 border-r border-slate-200 flex flex-col items-center py-3 shrink-0">
+            <div className="hidden lg:flex w-11 bg-slate-50 border-r border-slate-200 flex-col items-center py-3 shrink-0">
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed(false)}
@@ -1589,7 +1871,7 @@ export default function App() {
           )}
 
           {!readerExpanded && !sidebarCollapsed && (
-            <aside className="w-64 bg-slate-50 border-r border-slate-200 flex flex-col shrink-0 overflow-y-auto">
+            <aside className="hidden lg:flex w-64 bg-slate-50 border-r border-slate-200 flex-col shrink-0 overflow-y-auto">
               <div className="p-4 space-y-5">
                 {unreadCount > 0 && (
                   <div className="p-3 bg-white border border-blue-200 rounded-lg space-y-2">
@@ -2172,37 +2454,299 @@ export default function App() {
             </aside>
           )}
 
+          {/* Mobile & Tablet Collections/Filters Slide-Over Drawer */}
+          {!selectedPaper && mobileSidebarOpen && (
+            <div className="fixed inset-0 z-40 lg:hidden flex">
+              <div
+                className="fixed inset-0 bg-slate-900/40"
+                onClick={() => setMobileSidebarOpen(false)}
+              />
+              <aside className="relative z-10 w-80 max-w-[85vw] bg-slate-50 border-r border-slate-200 h-full flex flex-col overflow-y-auto shadow-xl">
+                <div className="px-4 h-12 border-b border-slate-200 bg-white flex items-center justify-between shrink-0">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+                    Collections &amp; Filters
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMobileSidebarOpen(false)}
+                    className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 space-y-5 flex-1">
+                  <div className="space-y-1 text-xs">
+                    <div className="px-2 pb-1 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                      Library Scopes
+                    </div>
+                    {(
+                      [
+                        { id: 'all', label: 'All Accessible', count: facets.counts.all },
+                        { id: 'favourites', label: 'Favourites', count: facets.counts.favourites },
+                        { id: 'read', label: 'Read', count: facets.counts.read },
+                        { id: 'mine', label: 'My Library', count: facets.counts.mine },
+                        { id: 'shared', label: 'Shared With Me', count: facets.counts.shared },
+                        { id: 'mentions', label: '@Mentions', count: facets.counts.mentions },
+                        { id: 'review', label: 'Needs Review', count: facets.counts.review },
+                        { id: 'bin', label: 'Bin', count: facets.counts.bin },
+                      ] as const
+                    ).map((item) => {
+                      const active = !activeCitationCollection && scope === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedCitationCollectionId(null);
+                            setScope(item.id);
+                            setSelectedPaper(null);
+                            readerReturnRef.current = null;
+                            setMobileSidebarOpen(false);
+                          }}
+                          className={`w-full min-h-[40px] flex items-center justify-between px-3 rounded-lg transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span>{item.label}</span>
+                          <span className="font-mono tabular-nums text-slate-400">
+                            {item.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {citationCollections.length > 0 && (
+                    <div className="space-y-1 pt-2 border-t border-slate-200 text-xs">
+                      <div className="px-2 pb-1 text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                        My Collections
+                      </div>
+                      {citationCollections.map((col) => {
+                        const active = activeCitationCollection?.id === col.id;
+                        return (
+                          <button
+                            key={col.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCitationCollectionId(col.id);
+                              setSelectedPaper(null);
+                              readerReturnRef.current = null;
+                              setMobileSidebarOpen(false);
+                            }}
+                            className={`w-full min-h-[40px] flex items-center justify-between px-3 rounded-lg cursor-pointer ${
+                              active
+                                ? 'bg-white text-blue-900 font-semibold border border-slate-200'
+                                : 'text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span className="truncate">{col.name}</span>
+                            <span className="font-mono tabular-nums text-slate-400 ml-2">
+                              {col.items.length}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-3 pt-2 border-t border-slate-200 text-xs">
+                    <div className="flex items-center justify-between px-2">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">
+                        Filters
+                      </span>
+                      {activeFilterCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedYear(null);
+                            setSelectedTag('');
+                            setReadFilter('all');
+                            setMinRating('');
+                            setReviewFilter('all');
+                          }}
+                          className="text-[11px] text-blue-900 hover:underline cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1 bg-slate-200/60 p-0.5 rounded-md">
+                      {(
+                        [
+                          { value: 'all', label: 'All' },
+                          { value: 'unread', label: 'Unread' },
+                          { value: 'read', label: 'Read' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            setSelectedCitationCollectionId(null);
+                            setSelectedPaper(null);
+                            if (scope === 'bin') setScope('all');
+                            setReadFilter(opt.value);
+                          }}
+                          className={`py-1.5 rounded text-[11px] font-medium cursor-pointer ${
+                            readFilter === opt.value
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={minRating}
+                        onChange={(e) => {
+                          setSelectedCitationCollectionId(null);
+                          setSelectedPaper(null);
+                          if (scope === 'bin') setScope('all');
+                          setMinRating(e.target.value as '' | '5' | '4' | '3' | 'unrated');
+                        }}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded text-slate-700"
+                      >
+                        <option value="">Any Rating</option>
+                        <option value="5">5★ Exact</option>
+                        <option value="4">4★ &amp; Up</option>
+                        <option value="3">3★ &amp; Up</option>
+                        <option value="unrated">Unrated</option>
+                      </select>
+
+                      <select
+                        value={reviewFilter}
+                        onChange={(e) => {
+                          setSelectedCitationCollectionId(null);
+                          setSelectedPaper(null);
+                          if (scope === 'bin') setScope('all');
+                          setReviewFilter(e.target.value as 'all' | 'true' | 'false');
+                        }}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-200 rounded text-slate-700"
+                      >
+                        <option value="all">All Metadata</option>
+                        <option value="true">Needs Review</option>
+                        <option value="false">Reviewed</option>
+                      </select>
+                    </div>
+
+                    {facets.years.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {facets.years.slice(0, 10).map((y) => {
+                          const active = !activeCitationCollection && selectedYear === y.year;
+                          return (
+                            <button
+                              key={y.year}
+                              type="button"
+                              onClick={() => {
+                                setSelectedCitationCollectionId(null);
+                                setSelectedPaper(null);
+                                if (scope === 'bin') setScope('all');
+                                setSelectedYear((prev) => (prev === y.year ? null : y.year));
+                              }}
+                              className={`px-2.5 py-1 rounded text-[11px] font-mono tabular-nums border cursor-pointer ${
+                                active
+                                  ? 'bg-blue-900 text-white border-blue-900 font-semibold'
+                                  : 'bg-white text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {y.year} ({y.count})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {facets.tags.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {facets.tags.map((t) => {
+                          const active = !activeCitationCollection && selectedTag === t.name;
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedCitationCollectionId(null);
+                                setSelectedPaper(null);
+                                if (scope === 'bin') setScope('all');
+                                setSelectedTag((prev) => (prev === t.name ? '' : t.name));
+                                setMobileSidebarOpen(false);
+                              }}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border cursor-pointer ${
+                                active ? 'ring-2 ring-blue-900 border-blue-900' : 'border-black/10'
+                              }`}
+                              style={{ backgroundColor: t.bgColor, color: t.textColor }}
+                            >
+                              #{t.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </aside>
+            </div>
+          )}
+
           {/* Center / Split-Pane Workspace */}
           <main className="flex-1 flex flex-col min-w-0 min-h-0">
             {!selectedPaper && activeCitationCollection ? (
-              <InlineCitationCollectionView
-                collection={activeCitationCollection}
-                templates={templates}
-                defaultTemplateId={currentUser.defaultCitationTemplateId}
-                searchInputRef={inlineCollectionSearchRef}
-                onCollectionsChanged={() => void reloadCitationCollections()}
-                onCollectionDeleted={() => {
-                  setSelectedCitationCollectionId(null);
-                  void reloadCitationCollections();
-                }}
-                onOpenLinkedPaper={(id) => void openPaperById(id)}
-                onOpenScholar={() => setNavView('scholar')}
-                onNotify={notify}
-              />
+              <>
+                <div className="lg:hidden px-4 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setMobileSidebarOpen(true)}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    Collections &amp; Filters
+                  </button>
+                </div>
+                <InlineCitationCollectionView
+                  collection={activeCitationCollection}
+                  templates={templates}
+                  defaultTemplateId={currentUser.defaultCitationTemplateId}
+                  searchInputRef={inlineCollectionSearchRef}
+                  onCollectionsChanged={() => void reloadCitationCollections()}
+                  onCollectionDeleted={() => {
+                    setSelectedCitationCollectionId(null);
+                    void reloadCitationCollections();
+                  }}
+                  onOpenLinkedPaper={(id) => void openPaperById(id)}
+                  onOpenScholar={() => setNavView('scholar')}
+                  onNotify={notify}
+                />
+              </>
             ) : !selectedPaper && scope === 'bin' ? (
               <div className="flex-1 flex flex-col min-h-0 bg-white">
-                <div className="px-6 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-4 shrink-0">
-                  <div>
-                    <h2 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
-                      <Trash2 className="w-4 h-4 text-slate-500" />
-                      <span>Deleted Papers Bin</span>
-                      <span className="font-mono text-xs text-slate-500 tabular-nums">
-                        ({binPapers.length})
-                      </span>
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Papers moved to the Bin are kept for 30 days before permanent deletion.
-                    </p>
+                <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 sm:gap-4 shrink-0">
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setMobileSidebarOpen(true)}
+                      className="lg:hidden min-h-[40px] inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer shrink-0"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                    </button>
+                    <div>
+                      <h2 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-2">
+                        <Trash2 className="w-4 h-4 text-slate-500" />
+                        <span>Deleted Papers Bin</span>
+                        <span className="font-mono text-xs text-slate-500 tabular-nums">
+                          ({binPapers.length})
+                        </span>
+                      </h2>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Papers moved to the Bin are kept for 30 days before permanent deletion.
+                      </p>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -2347,20 +2891,30 @@ export default function App() {
             ) : !selectedPaper ? (
               <>
                 {/* Search & Sort Toolbar */}
-                <div className="px-6 py-3.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-4 shrink-0">
-                  <div className="relative flex-1 min-w-[240px] max-w-xl">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      ref={librarySearchRef}
-                      type="search"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search titles, authors, tags, comments, DOI, or full text... (Press /)"
-                      className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-blue-900"
-                    />
+                <div className="px-4 sm:px-6 py-3 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 shrink-0">
+                  <div className="flex items-center gap-2 w-full sm:flex-1 sm:min-w-[220px] max-w-xl">
+                    <button
+                      type="button"
+                      onClick={() => setMobileSidebarOpen(true)}
+                      className="lg:hidden min-h-[40px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      Filters{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+                    </button>
+                    <div className="relative flex-1 min-w-0">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        ref={librarySearchRef}
+                        type="search"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Search titles, authors, tags, DOI, or full text... (/)"
+                        className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-blue-900"
+                      />
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <select
                       value={sortBy}
                       onChange={(e) =>
@@ -2463,7 +3017,7 @@ export default function App() {
                   if (visibleSelectedCount === 0) return null;
 
                   return (
-                    <div className="px-6 py-2.5 border-b border-blue-200 bg-blue-50/70 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
+                    <div className="px-4 sm:px-6 py-2.5 border-b border-blue-200 bg-blue-50/70 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
                       <div className="flex items-center gap-3">
                         <label className="inline-flex items-center gap-2 font-semibold text-blue-950 cursor-pointer">
                           <input
@@ -2735,7 +3289,7 @@ export default function App() {
                               setDragOverTarget(null);
                             }}
                             onClick={() => void openPaper(paper)}
-                            className={`px-6 py-3.5 cursor-pointer transition-colors flex items-start justify-between gap-4 ${
+                            className={`px-4 sm:px-6 py-3.5 cursor-pointer transition-colors flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 sm:gap-4 ${
                               isChecked ? 'bg-blue-50/40 hover:bg-blue-50/70' : 'hover:bg-slate-50'
                             }`}
                           >
@@ -2895,8 +3449,50 @@ export default function App() {
               </>
             ) : (
               /* Split-Pane PDF Reader + Tabbed Inspector */
-              <div className="flex-1 flex min-h-0">
-                <div className={`${readerExpanded ? 'w-full' : 'w-[56%]'} h-full min-w-0`}>
+              <div className="flex-1 flex flex-col lg:flex-row min-h-0">
+                {!readerExpanded && (
+                  <div className="lg:hidden px-4 py-2 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+                    <div className="inline-flex bg-slate-200/70 p-0.5 rounded-lg text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setMobilePaperPane('reader')}
+                        className={`min-h-[36px] px-3 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                          mobilePaperPane === 'reader'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        PDF Reader
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobilePaperPane('inspector')}
+                        className={`min-h-[36px] px-3 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                          mobilePaperPane === 'inspector'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        Inspector &amp; Notes
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={closeReader}
+                      className="min-h-[36px] px-2.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                    >
+                      Back to Library
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  className={`${
+                    readerExpanded
+                      ? 'w-full flex-1'
+                      : `${mobilePaperPane === 'reader' ? 'flex-1 lg:flex-none' : 'hidden lg:block'} w-full lg:w-[56%]`
+                  } lg:h-full min-h-0 min-w-0`}
+                >
                   <PdfReaderPane
                     paper={selectedPaper}
                     currentUser={currentUser}
@@ -2911,16 +3507,22 @@ export default function App() {
                     onPinCommentToSelection={(sel) => {
                       setPendingQuote(sel);
                       setReaderExpanded(false);
+                      setMobilePaperPane('inspector');
                       setRequestedTab({ tab: 'notes', nonce: Date.now() });
                     }}
                     onOpenCommentTab={() => {
                       setReaderExpanded(false);
+                      setMobilePaperPane('inspector');
                       setRequestedTab({ tab: 'notes', nonce: Date.now() });
                     }}
                   />
                 </div>
                 {!readerExpanded && (
-                  <div className="w-[44%] h-full min-w-0">
+                  <div
+                    className={`${
+                      mobilePaperPane === 'inspector' ? 'flex-1 lg:flex-none' : 'hidden lg:block'
+                    } w-full lg:w-[44%] lg:h-full min-h-0 min-w-0`}
+                  >
                     <PaperInspector
                       paper={selectedPaper}
                       comments={selectedComments}
@@ -2946,6 +3548,7 @@ export default function App() {
                         const matchedHl = commentId
                           ? selectedHighlights.find((h) => h.commentId === commentId)
                           : undefined;
+                        setMobilePaperPane('reader');
                         setPdfFocusLocation({
                           pageNumber,
                           highlightId: matchedHl?.id ?? null,
@@ -2999,7 +3602,7 @@ export default function App() {
             templates={templates}
             defaultTemplateId={currentUser.defaultCitationTemplateId}
             citationCollections={citationCollections}
-            libraryProxyUrl={currentUser.libraryProxyUrl}
+            libraryProxyUrl={currentUser.effectiveLibraryProxyUrl || currentUser.libraryProxyUrl}
             onCollectionsChanged={() => void reloadCitationCollections()}
             onPaperImported={() => void loadPapers()}
             onOpenPaperById={(id) => void openPaperById(id)}
@@ -3090,7 +3693,14 @@ export default function App() {
               setCurrentUser(updatedUser);
               void loadWorkspaceBasics();
             }}
-            onSettingsUpdated={setSettings}
+            onSettingsUpdated={(nextSettings) => {
+              setSettings(nextSettings);
+              setCurrentUser((prev) =>
+                prev && !prev.isLibraryProxyCustom
+                  ? { ...prev, effectiveLibraryProxyUrl: nextSettings.defaultLibraryProxyUrl }
+                  : prev
+              );
+            }}
             onLibraryChanged={() => void loadPapers()}
             onNotificationsChanged={handleNotificationsChanged}
             onNotify={notify}

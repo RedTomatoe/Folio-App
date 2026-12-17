@@ -42,6 +42,8 @@ export interface UserPublic {
   geminiConfigured: boolean;
   geminiKeyHint: string;
   libraryProxyUrl: string;
+  effectiveLibraryProxyUrl: string;
+  isLibraryProxyCustom: boolean;
 }
 
 export interface TagItem {
@@ -258,9 +260,40 @@ export interface LibrarySettings {
   enableCrossref: boolean;
   enableGeminiFallback: boolean;
   autoWatchInbox: boolean;
+  defaultLibraryProxyUrl: string;
   inboxDir: string;
   libraryDir: string;
   geminiConfigured: boolean;
+}
+
+export interface BackupFileInfo {
+  filename: string;
+  createdAt: string;
+  sizeBytes: number;
+  trigger: 'auto' | 'manual';
+  appVersion: string;
+  counts: {
+    users: number;
+    papers: number;
+    collections: number;
+    milestones: number;
+    records: number;
+  };
+}
+
+export interface BackupListResponse {
+  backups: BackupFileInfo[];
+  maxRetained: number;
+  autoBackupIntervalHours: number;
+  excludesPdfBinaries: boolean;
+}
+
+export interface BackupRestoreResult {
+  ok: boolean;
+  restoredAt: string;
+  sourceVersion: string;
+  counts: Record<string, number>;
+  sessionPreserved: boolean;
 }
 
 export interface IngestLogEntry {

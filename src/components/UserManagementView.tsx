@@ -208,7 +208,7 @@ export function UserManagementView({
   const activeCount = users.filter((u) => u.isActive).length;
 
   return (
-    <div className="max-w-6xl mx-auto px-8 py-8 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">User Management</h1>
@@ -300,7 +300,7 @@ export function UserManagementView({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-4">
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
             <div className="flex items-center gap-2">
               <UserPlus className="w-4 h-4 text-blue-900" />
               <h2 className="font-display text-base font-semibold text-slate-900">
@@ -389,7 +389,8 @@ export function UserManagementView({
 
         <div className="lg:col-span-8 space-y-4">
           <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
-            <table className="w-full text-left border-collapse">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[640px] text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                   <th className="py-3 px-4">User & Email</th>
@@ -513,7 +514,8 @@ export function UserManagementView({
                   })
                 )}
               </tbody>
-            </table>
+              </table>
+            </div>
           </div>
 
           {editingUser && (

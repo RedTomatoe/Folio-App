@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Award,
   Bell,
   BookCheck,
@@ -221,6 +222,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     recoveryKey: string;
   } | null>(null);
   const [copiedRecovery, setCopiedRecovery] = useState(false);
+  const [mobileStudentDetailOpen, setMobileStudentDetailOpen] = useState(false);
 
   const onNotificationsChangedRef = useRef(onNotificationsChanged);
   onNotificationsChangedRef.current = onNotificationsChanged;
@@ -407,6 +409,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
   function openStudentDetail(studentId: string) {
     setSelectedStudentId(studentId);
+    setMobileStudentDetailOpen(true);
     setActiveTab('students');
   }
 
@@ -838,7 +841,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
     <div className="flex-1 min-h-0 flex flex-col bg-slate-50 overflow-hidden">
       {/* Top Sub-Navigation & Summary Header */}
       <div className="bg-white border-b border-slate-200 shrink-0">
-        <div className="px-6 pt-3 flex flex-wrap items-center justify-between gap-4 border-b border-slate-100">
+        <div className="px-4 sm:px-6 pt-3 flex flex-wrap items-center justify-between gap-3 sm:gap-4 border-b border-slate-100">
           <div className="flex items-center gap-6 overflow-x-auto text-xs font-medium text-slate-600">
             <button
               type="button"
@@ -911,7 +914,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
         </div>
 
         {overview && (
-          <div className="px-6 py-3 grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="px-4 sm:px-6 py-3 grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 My Supervision Team
@@ -961,10 +964,10 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
       {/* TAB 1: OVERVIEW & DEADLINES (MAIN PAGE) */}
       {activeTab === 'overview' && (
-        <main className="flex-1 min-h-0 overflow-y-auto p-6">
-          <div className="max-w-6xl mx-auto space-y-6">
+        <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
+          <div className="max-w-6xl mx-auto space-y-5 sm:space-y-6">
             {/* Student Cohort & Degree Timeline Bars */}
-            <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
                 <div>
                   <h2 className="font-display text-base font-semibold text-slate-900">
@@ -1001,14 +1004,14 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="relative">
+                  <div className="relative w-full sm:w-auto">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="Filter students..."
-                      className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-48 focus:outline-none focus:border-blue-900"
+                      className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-full sm:w-48 focus:outline-none focus:border-blue-900"
                     />
                   </div>
                 </div>
@@ -1161,7 +1164,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
             </section>
 
             {/* All Shared Deadlines & Task Dates Board */}
-            <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
                 <div>
                   <h2 className="font-display text-base font-semibold text-slate-900">
@@ -1359,14 +1362,14 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                     ))}
                   </select>
 
-                  <div className="relative">
+                  <div className="relative w-full sm:w-auto">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
                       value={deadlineSearch}
                       onChange={(e) => setDeadlineSearch(e.target.value)}
                       placeholder="Search deadlines..."
-                      className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-48 focus:outline-none focus:border-blue-900"
+                      className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-full sm:w-48 focus:outline-none focus:border-blue-900"
                     />
                   </div>
                 </div>
@@ -1509,7 +1512,11 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
       {activeTab === 'students' && (
         <div className="flex-1 min-h-0 flex overflow-hidden">
           {/* Left Directory */}
-          <aside className="w-80 shrink-0 border-r border-slate-200 bg-white flex flex-col min-h-0">
+          <aside
+            className={`${
+              mobileStudentDetailOpen ? 'hidden lg:flex' : 'flex w-full'
+            } lg:w-80 shrink-0 border-r border-slate-200 bg-white flex-col min-h-0`}
+          >
             <div className="p-3.5 border-b border-slate-200 space-y-2.5 shrink-0">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-display text-sm font-semibold text-slate-900 flex items-center gap-1.5">
@@ -1581,7 +1588,10 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                     <button
                       key={s.studentId}
                       type="button"
-                      onClick={() => setSelectedStudentId(s.studentId)}
+                      onClick={() => {
+                        setSelectedStudentId(s.studentId);
+                        setMobileStudentDetailOpen(true);
+                      }}
                       className={`w-full text-left px-3.5 py-3 flex items-start gap-2.5 transition-colors cursor-pointer ${
                         isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
                       }`}
@@ -1635,7 +1645,21 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
           </aside>
 
           {/* Right Student Workspace */}
-          <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-6">
+          <main
+            className={`${
+              mobileStudentDetailOpen ? 'flex flex-col' : 'hidden lg:block'
+            } flex-1 min-w-0 min-h-0 overflow-y-auto p-4 sm:p-6`}
+          >
+            <div className="lg:hidden mb-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => setMobileStudentDetailOpen(false)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-900 hover:underline cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to Student Directory
+              </button>
+            </div>
             {!selectedStudent ? (
               <div className="max-w-md mx-auto py-16 text-center space-y-2">
                 <Users className="w-8 h-8 text-slate-300 mx-auto" />
@@ -1645,9 +1669,9 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                 </p>
               </div>
             ) : (
-              <div className="max-w-4xl mx-auto space-y-6">
+              <div className="max-w-4xl mx-auto space-y-5 sm:space-y-6 w-full">
                 {/* Student Header Card with Timeline Bar & Degree Completion */}
-                <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div className="flex items-center gap-3.5 min-w-0">
                       <AcademicAvatar avatarId={selectedStudent.avatarId} size="lg" />
@@ -2437,9 +2461,9 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
       {/* TAB 3: STUDENT SUPERVISION RECORD PAGE */}
       {activeTab === 'records' && (
-        <main className="flex-1 min-h-0 overflow-y-auto p-6">
-          <div className="max-w-6xl mx-auto space-y-6">
-            <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
+          <div className="max-w-6xl mx-auto space-y-5 sm:space-y-6">
+            <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100">
                 <div>
                   <h2 className="font-display text-base font-semibold text-slate-900">
@@ -2530,14 +2554,14 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
                     ))}
                   </select>
 
-                  <div className="relative">
+                  <div className="relative w-full sm:w-auto">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="text"
                       value={recordSearch}
                       onChange={(e) => setRecordSearch(e.target.value)}
                       placeholder="Search student, thesis, outcome..."
-                      className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-56 focus:outline-none focus:border-blue-900"
+                      className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-full sm:w-56 focus:outline-none focus:border-blue-900"
                     />
                   </div>
                 </div>
@@ -2657,7 +2681,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
 
       {/* TAB 4: NOTIFICATION SETTINGS */}
       {activeTab === 'notifications' && overview && (
-        <main className="flex-1 min-h-0 overflow-y-auto p-6">
+        <main className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
           <div className="max-w-4xl mx-auto">
             <DeadlineNotificationSettingsPanel
               preferences={overview.notificationPreferences}
@@ -2861,7 +2885,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
         >
           <form
             onSubmit={handleEnrollDegreeSubmit}
-            className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md max-h-[92dvh] overflow-y-auto"
           >
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <div>
@@ -3147,7 +3171,7 @@ export const SupervisorView: React.FC<SupervisorViewProps> = ({
           aria-modal="true"
           className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
         >
-          <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-lg overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-lg max-h-[92dvh] overflow-y-auto">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <h3 className="font-display text-base font-semibold text-slate-900">
                 Add Research Student

@@ -1,21 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
   Check,
   ChevronRight,
   Cloud,
   CloudDownload,
   CloudUpload,
   Copy,
+  Download,
   Folder,
   FolderSync,
   GitBranch,
   HardDrive,
   KeyRound,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldAlert,
   Sparkles,
   Trash2,
+  Upload,
   User as UserIcon,
   X,
 } from 'lucide-react';
@@ -34,10 +38,13 @@ import {
   APP_VERSION,
 } from '../generated/appVersion.ts';
 import { ACADEMIC_AVATAR_OPTIONS, AcademicAvatar } from './AcademicAvatar.tsx';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { DeadlineNotificationSettingsPanel } from './SupervisionShared.tsx';
 import type {
   AcademicAvatarId,
   AppVersionInfo,
+  BackupFileInfo,
+  BackupListResponse,
   CitationCollection,
   CitationTemplate,
   DriveFolderItem,
@@ -50,6 +57,24 @@ import type {
   UserDriveSettings,
   UserPublic,
 } from '../types/folio.ts';
+
+function formatBackupBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 interface SettingsViewProps {
   currentUser: UserPublic;
@@ -137,10 +162,25 @@ export function SettingsView({
   );
   const [autoWatchInbox, setAutoWatchInbox] = useState(settings?.autoWatchInbox ?? true);
   const [reorganizeExisting, setReorganizeExisting] = useState(true);
+  const [defaultLibraryProxyUrl, setDefaultLibraryProxyUrl] = useState(
+    settings?.defaultLibraryProxyUrl || ''
+  );
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
 
   const [logs, setLogs] = useState<IngestLogEntry[]>([]);
+
+  // Admin Metadata Backups state
+  const [backupList, setBackupList] = useState<BackupListResponse | null>(null);
+  const [loadingBackups, setLoadingBackups] = useState(false);
+  const [creatingSnapshot, setCreatingSnapshot] = useState(false);
+  const [downloadingExport, setDownloadingExport] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [deletingBackupName, setDeletingBackupName] = useState<string | null>(null);
+  const [confirmRestoreFile, setConfirmRestoreFile] = useState<File | null>(null);
+  const [confirmRestoreSnapshot, setConfirmRestoreSnapshot] = useState<BackupFileInfo | null>(null);
+  const [confirmDeleteSnapshot, setConfirmDeleteSnapshot] = useState<BackupFileInfo | null>(null);
+  const backupUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Password change form
   const [currentPassword, setCurrentPassword] = useState('');
@@ -176,6 +216,7 @@ export function SettingsView({
       setEnableCrossref(settings.enableCrossref);
       setEnableGeminiFallback(settings.enableGeminiFallback);
       setAutoWatchInbox(settings.autoWatchInbox);
+      setDefaultLibraryProxyUrl(settings.defaultLibraryProxyUrl || '');
     }
   }, [settings]);
 
@@ -199,12 +240,34 @@ export function SettingsView({
     }
   }
 
+  async function loadAdminBackups() {
+    if (currentUser.role !== 'admin') return;
+    setLoadingBackups(true);
+    try {
+      const data = await api.getAdminBackups();
+      setBackupList(data);
+    } catch {
+      // Ignore
+    } finally {
+      setLoadingBackups(false);
+    }
+  }
+
   useEffect(() => {
     void loadLogs();
     void loadDriveSettings();
     void api.getVersion().then(setVersionInfo).catch(() => {});
     void api.getNotificationPreferences().then(setNotifPrefs).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (currentUser.role === 'admin') {
+      void loadAdminBackups();
+    } else {
+      setBackupList(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser.role]);
 
   async function handleSaveNotificationPreferences(patch: Partial<NotificationPreferences>) {
     try {
@@ -221,6 +284,7 @@ export function SettingsView({
     e.preventDefault();
     setSavingProfile(true);
     try {
+      const trimmedProxy = libraryProxyUrl.trim();
       const updated = await api.updateProfile({
         username: profileUsername,
         displayName: profileName,
@@ -231,7 +295,8 @@ export function SettingsView({
         folderStructure: myFolderStructure,
         namingPattern: myNamingPattern,
         reorganizeExisting: reorganizeMyExisting,
-        libraryProxyUrl: libraryProxyUrl.trim(),
+        libraryProxyUrl: trimmedProxy,
+        revertLibraryProxy: !trimmedProxy,
       });
       onUserUpdated(updated);
       if (updated.movedCount && updated.movedCount > 0) {
@@ -242,6 +307,24 @@ export function SettingsView({
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to update profile');
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
+  async function handleRevertLibraryProxy() {
+    setSavingProfile(true);
+    try {
+      const updated = await api.updateProfile({ revertLibraryProxy: true });
+      setLibraryProxyUrl('');
+      onUserUpdated(updated);
+      onNotify(
+        updated.effectiveLibraryProxyUrl
+          ? 'Reverted to the workspace default library proxy'
+          : 'Cleared custom library proxy override'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not revert library proxy');
     } finally {
       setSavingProfile(false);
     }
@@ -403,6 +486,7 @@ export function SettingsView({
         enableGeminiFallback,
         autoWatchInbox,
         reorganizeExisting,
+        defaultLibraryProxyUrl: defaultLibraryProxyUrl.trim(),
       });
       onSettingsUpdated(res.settings);
       if (res.movedCount > 0) {
@@ -415,6 +499,103 @@ export function SettingsView({
       onNotify(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleDownloadBackupExport() {
+    setDownloadingExport(true);
+    try {
+      const { blob, filename } = await api.downloadAdminBackupExport();
+      triggerBlobDownload(blob, filename);
+      onNotify(`Downloaded metadata backup (${filename})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not export backup');
+    } finally {
+      setDownloadingExport(false);
+    }
+  }
+
+  async function handleCreateBackupSnapshot() {
+    setCreatingSnapshot(true);
+    try {
+      const res = await api.createAdminBackupSnapshot();
+      setBackupList({
+        backups: res.backups,
+        maxRetained: res.maxRetained,
+        autoBackupIntervalHours: res.autoBackupIntervalHours,
+        excludesPdfBinaries: res.excludesPdfBinaries,
+      });
+      onNotify(`Saved backup snapshot (${res.snapshot.filename})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not create backup snapshot');
+    } finally {
+      setCreatingSnapshot(false);
+    }
+  }
+
+  async function handleDownloadSnapshotFile(backup: BackupFileInfo) {
+    try {
+      const blob = await api.downloadAdminBackupFile(backup.filename);
+      triggerBlobDownload(blob, backup.filename);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not download snapshot');
+    }
+  }
+
+  async function handleConfirmRestoreSnapshot() {
+    if (!confirmRestoreSnapshot) return;
+    setRestoringBackup(true);
+    try {
+      const res = await api.restoreAdminBackupFile(confirmRestoreSnapshot.filename);
+      const totalRows = Object.values(res.counts || {}).reduce((sum, n) => sum + n, 0);
+      setConfirmRestoreSnapshot(null);
+      await Promise.all([loadAdminBackups(), loadLogs(), loadDriveSettings()]);
+      onLibraryChanged();
+      onNotify(
+        `Restored workspace from ${confirmRestoreSnapshot.filename} (${totalRows.toLocaleString()} records)`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to restore backup snapshot');
+    } finally {
+      setRestoringBackup(false);
+    }
+  }
+
+  async function handleConfirmRestoreUploadedFile() {
+    if (!confirmRestoreFile) return;
+    setRestoringBackup(true);
+    try {
+      const res = await api.uploadAndRestoreAdminBackup(confirmRestoreFile);
+      const totalRows = Object.values(res.counts || {}).reduce((sum, n) => sum + n, 0);
+      const name = confirmRestoreFile.name;
+      setConfirmRestoreFile(null);
+      await Promise.all([loadAdminBackups(), loadLogs(), loadDriveSettings()]);
+      onLibraryChanged();
+      onNotify(`Restored workspace from "${name}" (${totalRows.toLocaleString()} records)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to restore uploaded backup');
+    } finally {
+      setRestoringBackup(false);
+    }
+  }
+
+  async function handleConfirmDeleteSnapshot() {
+    if (!confirmDeleteSnapshot) return;
+    setDeletingBackupName(confirmDeleteSnapshot.filename);
+    try {
+      const res = await api.deleteAdminBackupFile(confirmDeleteSnapshot.filename);
+      setBackupList({
+        backups: res.backups,
+        maxRetained: res.maxRetained,
+        autoBackupIntervalHours: res.autoBackupIntervalHours,
+        excludesPdfBinaries: res.excludesPdfBinaries,
+      });
+      setConfirmDeleteSnapshot(null);
+      onNotify('Deleted backup snapshot');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not delete backup snapshot');
+    } finally {
+      setDeletingBackupName(null);
     }
   }
 
@@ -502,11 +683,16 @@ export function SettingsView({
     }
   }
 
+  const activeChannel = versionInfo?.channel ?? APP_CHANNEL;
+  const baseVersionTag = activeChannel
+    ? `v${versionInfo?.baseVersion || APP_BASE_VERSION}-${activeChannel}`
+    : `v${versionInfo?.baseVersion || APP_BASE_VERSION}`;
+
   return (
-    <div className="max-w-5xl mx-auto px-8 py-8 space-y-8">
+    <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 space-y-6 sm:space-y-8">
       <div className="pb-5 border-b border-slate-200">
-        <h1 className="font-display text-2xl font-semibold text-slate-900">
-          Profile, Drive & Library Settings
+        <h1 className="font-display text-xl sm:text-2xl font-semibold text-slate-900">
+          Profile, Drive &amp; Library Settings
         </h1>
         <p className="text-sm text-slate-600 mt-1">
           Update your profile and email, configure personal Google Drive or Shared Drive folders,
@@ -517,9 +703,9 @@ export function SettingsView({
       {/* Personal Profile, Avatar & Preferences */}
       <form
         onSubmit={handleSaveProfile}
-        className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
+        className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6"
       >
-        <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
           <div className="flex items-center gap-3">
             <AcademicAvatar avatarId={profileAvatarId} size="md" />
             <div>
@@ -729,38 +915,59 @@ export function SettingsView({
           </label>
         </div>
 
-        {/* Institutional Library Proxy URL (Optional for Scholar Access) */}
-        <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+        {/* Institutional Library Proxy URL (Optional override or workspace default) */}
+        <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor="library-proxy-url"
               className="text-xs font-semibold text-slate-900"
             >
-              Institutional Library Proxy URL (Optional — for Scholar Access)
+              Institutional Library Proxy URL (for Scholar Access)
             </label>
-            {libraryProxyUrl.trim() && (
-              <button
-                type="button"
-                onClick={() => setLibraryProxyUrl('')}
-                className="text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
-              >
-                Clear
-              </button>
-            )}
+            <div className="flex items-center gap-3">
+              <span className="text-[11px] font-medium text-slate-600">
+                {currentUser.isLibraryProxyCustom || libraryProxyUrl.trim()
+                  ? settings?.defaultLibraryProxyUrl
+                    ? 'Custom override active'
+                    : 'Custom proxy configured'
+                  : settings?.defaultLibraryProxyUrl
+                    ? 'Using workspace default'
+                    : 'Not configured'}
+              </span>
+              {(currentUser.isLibraryProxyCustom || Boolean(libraryProxyUrl.trim())) && (
+                <button
+                  type="button"
+                  disabled={savingProfile}
+                  onClick={() => void handleRevertLibraryProxy()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-900 hover:underline disabled:opacity-50 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  {settings?.defaultLibraryProxyUrl ? 'Revert to Default' : 'Clear'}
+                </button>
+              )}
+            </div>
           </div>
           <input
             id="library-proxy-url"
             type="url"
             value={libraryProxyUrl}
             onChange={(e) => setLibraryProxyUrl(e.target.value)}
-            placeholder="https://login.ru.ac.za/login?url="
+            placeholder={
+              settings?.defaultLibraryProxyUrl || 'https://ezproxy.university.edu/login?url='
+            }
             className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
           />
+          {settings?.defaultLibraryProxyUrl && (
+            <div className="text-[11px] text-slate-600 break-all">
+              Workspace default set by admin:{' '}
+              <code className="font-mono text-slate-800">{settings.defaultLibraryProxyUrl}</code>
+            </div>
+          )}
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            If your university uses EZproxy (e.g. Rhodes University{' '}
-            <code className="font-mono text-slate-700">https://login.ru.ac.za/login?url=</code>),
-            paste the prefix here to add a one-click &ldquo;Library Access&rdquo; link on Scholar search results.
-            Leave blank if you use campus Wi-Fi, university VPN, or publisher &ldquo;Sign in via institution&rdquo; SSO directly.
+            If your university uses an institutional proxy (e.g.{' '}
+            <code className="font-mono text-slate-700">https://ezproxy.university.edu/login?url=</code>),
+            enter a custom prefix here to override the workspace default, or leave it blank to inherit
+            the admin setting automatically.
           </p>
         </div>
 
@@ -787,11 +994,11 @@ export function SettingsView({
       {/* Personal Gemini API Key (Per-User Encrypted) */}
       <form
         onSubmit={handleSaveGeminiKey}
-        className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+        className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
           <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-blue-900" />
+            <Sparkles className="w-4 h-4 text-blue-900 shrink-0" />
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900">
                 Personal Gemini API Key
@@ -824,7 +1031,7 @@ export function SettingsView({
                 : 'Paste your personal Gemini API key (e.g. AIza...)'
             }
             autoComplete="off"
-            className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+            className="w-full sm:flex-1 sm:min-w-[220px] min-w-0 px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
           />
           <button
             type="submit"
@@ -853,7 +1060,7 @@ export function SettingsView({
       </form>
 
       {/* Personal Google Drive Ingestion & Storage */}
-      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -1110,7 +1317,7 @@ export function SettingsView({
       </div>
 
       {/* Docker Paths & Inbox Status */}
-      <div className="bg-slate-50 border border-slate-200 rounded-xl p-6 space-y-4">
+      <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <FolderSync className="w-4 h-4 text-blue-900" />
@@ -1142,141 +1349,333 @@ export function SettingsView({
       </div>
 
       {currentUser.role === 'admin' && (
-        <form
-          onSubmit={handleSaveSettings}
-          className="bg-white border border-slate-200 rounded-xl p-6 space-y-6"
-        >
-          <h2 className="font-display text-base font-semibold text-slate-900">
-            Directory Organization & Metadata Pipeline
-          </h2>
+        <>
+          <form
+            onSubmit={handleSaveSettings}
+            className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6"
+          >
+            <h2 className="font-display text-base font-semibold text-slate-900">
+              Workspace Defaults, Directory Organization &amp; Metadata Pipeline
+            </h2>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Directory Hierarchy
-              </label>
-              <select
-                value={folderStructure}
-                onChange={(e) => setFolderStructure(e.target.value as FolderStructure)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
-              >
-                <option value="flat_author_year_title">Single Library Folder (no subfolders)</option>
-                <option value="year_author_title">By Year Folder (2024 / Author - Year - Title.pdf)</option>
-                <option value="author_year_title">By First Author Folder (Vaswani / Author - Year - Title.pdf)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Filename Template
-              </label>
-              <select
-                value={namingPattern}
-                onChange={(e) => setNamingPattern(e.target.value as NamingPattern)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
-              >
-                <option value="author_year_title">Author - Year - Title.pdf</option>
-                <option value="year_author_title">Year - Author - Title.pdf</option>
-                <option value="author_paren_year_title">Author (Year) Title.pdf</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="space-y-3 pt-2 border-t border-slate-200 text-xs">
-            <label className="flex items-start gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={enableCrossref}
-                onChange={(e) => setEnableCrossref(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-blue-900"
-              />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               <div>
-                <span className="font-medium text-slate-900">
-                  Primary: Local PDF + Crossref DOI Lookup
-                </span>
-                <p className="text-slate-500 mt-0.5">
-                  Reads embedded PDF metadata and text first, then enriches bibliographic details via
-                  Crossref when a DOI or title match is found.
-                </p>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Directory Hierarchy
+                </label>
+                <select
+                  value={folderStructure}
+                  onChange={(e) => setFolderStructure(e.target.value as FolderStructure)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  <option value="flat_author_year_title">Single Library Folder (no subfolders)</option>
+                  <option value="year_author_title">By Year Folder (2024 / Author - Year - Title.pdf)</option>
+                  <option value="author_year_title">By First Author Folder (Vaswani / Author - Year - Title.pdf)</option>
+                </select>
               </div>
-            </label>
 
-            <label className="flex items-start gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={enableGeminiFallback}
-                onChange={(e) => setEnableGeminiFallback(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-blue-900"
-              />
               <div>
-                <span className="font-medium text-slate-900">
-                  Optional: Personal AI Extraction Fallback{' '}
-                  <span className="text-slate-500 font-normal">
-                    (
-                    {currentUser.geminiConfigured
-                      ? `Your personal key active (${currentUser.geminiKeyHint})`
-                      : 'Requires each user to add their own Gemini API key'}
-                    )
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Filename Template
+                </label>
+                <select
+                  value={namingPattern}
+                  onChange={(e) => setNamingPattern(e.target.value as NamingPattern)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md text-slate-900"
+                >
+                  <option value="author_year_title">Author - Year - Title.pdf</option>
+                  <option value="year_author_title">Year - Author - Title.pdf</option>
+                  <option value="author_paren_year_title">Author (Year) Title.pdf</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="admin-default-library-proxy"
+                  className="text-xs font-semibold text-slate-900"
+                >
+                  Default Institutional Library Proxy URL (All Users)
+                </label>
+                {defaultLibraryProxyUrl.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setDefaultLibraryProxyUrl('')}
+                    className="text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    Clear Default
+                  </button>
+                )}
+              </div>
+              <input
+                id="admin-default-library-proxy"
+                type="url"
+                value={defaultLibraryProxyUrl}
+                onChange={(e) => setDefaultLibraryProxyUrl(e.target.value)}
+                placeholder="https://ezproxy.university.edu/login?url="
+                className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-md text-slate-900 focus:outline-none focus:border-blue-900"
+              />
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Applies automatically to all researchers on Scholar search results. Individual users
+                can override this in their own profile and revert back to this default at any time.
+              </p>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t border-slate-200 text-xs">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableCrossref}
+                  onChange={(e) => setEnableCrossref(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-blue-900"
+                />
+                <div>
+                  <span className="font-medium text-slate-900">
+                    Primary: Local PDF + Crossref DOI Lookup
                   </span>
+                  <p className="text-slate-500 mt-0.5">
+                    Reads embedded PDF metadata and text first, then enriches bibliographic details via
+                    Crossref when a DOI or title match is found.
+                  </p>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableGeminiFallback}
+                  onChange={(e) => setEnableGeminiFallback(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-blue-900"
+                />
+                <div>
+                  <span className="font-medium text-slate-900">
+                    Optional: Personal AI Extraction Fallback{' '}
+                    <span className="text-slate-500 font-normal">
+                      (
+                      {currentUser.geminiConfigured
+                        ? `Your personal key active (${currentUser.geminiKeyHint})`
+                        : 'Requires each user to add their own Gemini API key'}
+                      )
+                    </span>
+                  </span>
+                  <p className="text-slate-500 mt-0.5">
+                    Uses the uploading or requesting user&rsquo;s personal Gemini API key when local
+                    PDF parsing and Crossref leave title, authors, or year incomplete. No global
+                    server key is used.
+                  </p>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoWatchInbox}
+                  onChange={(e) => setAutoWatchInbox(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-blue-900"
+                />
+                <div>
+                  <span className="font-medium text-slate-900">
+                    Automatically Watch Shared Inbox Folder
+                  </span>
+                  <p className="text-slate-500 mt-0.5">
+                    Ingests new PDFs as soon as they finish copying into the shared inbox directory.
+                  </p>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 cursor-pointer pt-2 border-t border-slate-200">
+                <input
+                  type="checkbox"
+                  checked={reorganizeExisting}
+                  onChange={(e) => setReorganizeExisting(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-blue-900"
+                />
+                <div>
+                  <span className="font-medium text-slate-900">
+                    Move and rename existing library files on disk to match new structure
+                  </span>
+                </div>
+              </label>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {saving ? 'Applying...' : 'Save Settings'}
+              </button>
+            </div>
+          </form>
+
+          {/* Admin Metadata Backups & Restore */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200">
+              <div className="flex items-start gap-2.5">
+                <Archive className="w-4 h-4 text-blue-900 mt-0.5 shrink-0" />
+                <div>
+                  <h2 className="font-display text-base font-semibold text-slate-900">
+                    Workspace Metadata Backups &amp; Restore
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Lightweight backups preserve all library records, collections, tags, highlights,
+                    notes, citations, RSS feeds, messages, supervision tracking, users, and settings
+                    while excluding PDF files on disk so backups stay small. Automatic compressed
+                    snapshots run every {backupList?.autoBackupIntervalHours ?? 12} hours, keeping the last{' '}
+                    {backupList?.maxRetained ?? 5}.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingExport}
+                  onClick={() => void handleDownloadBackupExport()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  {downloadingExport ? 'Preparing...' : 'Download Backup (.json)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={creatingSnapshot}
+                  onClick={() => void handleCreateBackupSnapshot()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {creatingSnapshot ? 'Saving...' : 'Save Server Snapshot'}
+                </button>
+                <input
+                  ref={backupUploadInputRef}
+                  type="file"
+                  accept=".json,.gz,.json.gz,application/json,application/gzip"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] || null;
+                    e.target.value = '';
+                    if (file) setConfirmRestoreFile(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={restoringBackup}
+                  onClick={() => backupUploadInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Restore from File
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-800">
+                  Retained Server Snapshots (Last {backupList?.maxRetained ?? 5})
                 </span>
-                <p className="text-slate-500 mt-0.5">
-                  Uses the uploading or requesting user&rsquo;s personal Gemini API key when local
-                  PDF parsing and Crossref leave title, authors, or year incomplete. No global
-                  server key is used.
+                <button
+                  type="button"
+                  onClick={() => void loadAdminBackups()}
+                  disabled={loadingBackups}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingBackups ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+
+              {loadingBackups && !backupList ? (
+                <p className="text-xs text-slate-500 py-4 text-center">Loading snapshots...</p>
+              ) : !backupList || backupList.backups.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 px-3 bg-slate-50 border border-slate-200 rounded-lg text-center">
+                  No server snapshots saved yet. Click &ldquo;Save Server Snapshot&rdquo; to create
+                  one immediately.
                 </p>
-              </div>
-            </label>
+              ) : (
+                <div className="border border-slate-200 rounded-lg divide-y divide-slate-200">
+                  {backupList.backups.map((item) => (
+                    <div
+                      key={item.filename}
+                      className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="font-mono font-medium text-slate-900 truncate">
+                            {item.filename}
+                          </span>
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="font-medium text-slate-700 capitalize">
+                            {item.trigger}
+                          </span>
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-600">
+                            {formatBackupBytes(item.sizeBytes)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span>{new Date(item.createdAt).toLocaleString()}</span>
+                          {item.counts && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="tabular-nums">
+                                {item.counts.papers} papers, {item.counts.users} users,{' '}
+                                {item.counts.collections} collections
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
 
-            <label className="flex items-start gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoWatchInbox}
-                onChange={(e) => setAutoWatchInbox(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-blue-900"
-              />
-              <div>
-                <span className="font-medium text-slate-900">
-                  Automatically Watch Shared Inbox Folder
-                </span>
-                <p className="text-slate-500 mt-0.5">
-                  Ingests new PDFs as soon as they finish copying into the shared inbox directory.
-                </p>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2.5 cursor-pointer pt-2 border-t border-slate-200">
-              <input
-                type="checkbox"
-                checked={reorganizeExisting}
-                onChange={(e) => setReorganizeExisting(e.target.checked)}
-                className="mt-0.5 rounded border-slate-300 text-blue-900"
-              />
-              <div>
-                <span className="font-medium text-slate-900">
-                  Move and rename existing library files on disk to match new structure
-                </span>
-              </div>
-            </label>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadSnapshotFile(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          Download
+                        </button>
+                        <button
+                          type="button"
+                          disabled={restoringBackup}
+                          onClick={() => setConfirmRestoreSnapshot(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded-md cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Restore
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingBackupName === item.filename}
+                          onClick={() => setConfirmDeleteSnapshot(item)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-red-700 bg-red-50 hover:bg-red-100 disabled:opacity-50 rounded-md cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
-
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {saving ? 'Applying...' : 'Save Settings'}
-            </button>
-          </div>
-        </form>
+        </>
       )}
 
       {/* Account Password Update & Personal Recovery Key */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form
           onSubmit={handleChangePassword}
-          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
         >
           <div className="flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-blue-900" />
@@ -1324,7 +1723,7 @@ export function SettingsView({
           </div>
         </form>
 
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4 flex flex-col justify-between">
+        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4 flex flex-col justify-between">
           <div className="space-y-2">
             <div className="flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-blue-900" />
@@ -1431,8 +1830,8 @@ export function SettingsView({
               Application Version &amp; Releases
             </h2>
             <p className="text-xs text-slate-600">
-              Automatically tracks iterations since v{versionInfo?.baseVersion || APP_BASE_VERSION}-
-              {versionInfo?.channel || APP_CHANNEL} and publishes matching tags to GitHub Releases.
+              Automatically tracks iterations since {baseVersionTag} and publishes matching tags to
+              GitHub Releases.
             </p>
           </div>
         </div>
@@ -1598,6 +1997,51 @@ export function SettingsView({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmRestoreSnapshot)}
+        title="Restore Metadata Snapshot?"
+        description={
+          confirmRestoreSnapshot
+            ? `Restoring "${confirmRestoreSnapshot.filename}" replaces all database records (library metadata, collections, tags, highlights, notes, citations, RSS feeds, messages, supervision records, users, and settings) with the snapshot state. PDF files on disk are untouched.`
+            : ''
+        }
+        confirmLabel="Restore Snapshot"
+        destructive
+        busy={restoringBackup}
+        onConfirm={() => void handleConfirmRestoreSnapshot()}
+        onCancel={() => setConfirmRestoreSnapshot(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmRestoreFile)}
+        title="Restore Backup from File?"
+        description={
+          confirmRestoreFile
+            ? `Restoring "${confirmRestoreFile.name}" replaces all current workspace database records (library metadata, users, settings, collections, notes, supervision, and messages) with the backup contents. PDF files on disk are untouched.`
+            : ''
+        }
+        confirmLabel="Upload & Restore"
+        destructive
+        busy={restoringBackup}
+        onConfirm={() => void handleConfirmRestoreUploadedFile()}
+        onCancel={() => setConfirmRestoreFile(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteSnapshot)}
+        title="Delete Server Backup Snapshot?"
+        description={
+          confirmDeleteSnapshot
+            ? `Permanently delete snapshot "${confirmDeleteSnapshot.filename}" from the server backups folder?`
+            : ''
+        }
+        confirmLabel="Delete Snapshot"
+        destructive
+        busy={Boolean(deletingBackupName)}
+        onConfirm={() => void handleConfirmDeleteSnapshot()}
+        onCancel={() => setConfirmDeleteSnapshot(null)}
+      />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 {
-  "baseVersion": "1.0",
-  "channel": "alpha",
+  "baseVersion": "1.1",
+  "channel": "",
   "baseCommitCount": 0,
   "iteration": 0,
-  "version": "v1.0-alpha"
+  "version": "v1.1"
 }

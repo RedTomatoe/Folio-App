@@ -763,6 +763,7 @@ const defaultSettings: Record<string, string> = {
   enableCrossref: 'true',
   enableGeminiFallback: 'true',
   autoWatchInbox: 'true',
+  defaultLibraryProxyUrl: '',
 };
 
 const insertSetting = db.prepare(
@@ -1107,7 +1108,16 @@ export interface RawUserRow {
   paper_count?: number;
 }
 
+export function getDefaultLibraryProxyUrl(): string {
+  const row = db
+    .prepare("SELECT value FROM settings WHERE key = 'defaultLibraryProxyUrl'")
+    .get() as { value?: string } | undefined;
+  return (row?.value || '').trim();
+}
+
 export function mapUserRowToPublic(row: RawUserRow): UserPublic {
+  const customProxy = (row.library_proxy_url || '').trim();
+  const defaultProxy = getDefaultLibraryProxyUrl();
   return {
     id: row.id,
     username: row.username,
@@ -1124,7 +1134,9 @@ export function mapUserRowToPublic(row: RawUserRow): UserPublic {
     namingPattern: normalizeNamingPattern(row.naming_pattern),
     geminiConfigured: Boolean(row.gemini_configured),
     geminiKeyHint: row.gemini_key_hint || '',
-    libraryProxyUrl: row.library_proxy_url || '',
+    libraryProxyUrl: customProxy,
+    effectiveLibraryProxyUrl: customProxy || defaultProxy,
+    isLibraryProxyCustom: Boolean(customProxy),
   };
 }
 
@@ -1180,6 +1192,7 @@ export function getSettings(forUserId?: string): LibrarySettings {
     enableCrossref: map.get('enableCrossref') !== 'false',
     enableGeminiFallback: map.get('enableGeminiFallback') !== 'false',
     autoWatchInbox: map.get('autoWatchInbox') !== 'false',
+    defaultLibraryProxyUrl: (map.get('defaultLibraryProxyUrl') || '').trim(),
     inboxDir: INBOX_DIR,
     libraryDir: LIBRARY_DIR,
     geminiConfigured: forUserId ? Boolean(getUserGeminiApiKey(forUserId)) : false,
@@ -1213,6 +1226,7 @@ export function updateSettings(partial: Partial<LibrarySettings>): LibrarySettin
     'enableCrossref',
     'enableGeminiFallback',
     'autoWatchInbox',
+    'defaultLibraryProxyUrl',
   ];
   for (const key of allowed) {
     if (partial[key] !== undefined) {

@@ -125,17 +125,17 @@ export function WelcomeAuthPage({
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
-      <header className="bg-white border-b border-slate-200 px-8 py-4 flex items-center justify-between gap-8">
+      <header className="bg-white border-b border-slate-200 px-4 sm:px-8 py-3.5 sm:py-4 flex items-center justify-between gap-4 sm:gap-8">
         <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
           Folio
         </span>
-        <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">
+        <span className="hidden sm:inline text-xs text-slate-500 whitespace-nowrap shrink-0">
           Academic PDF Library & Citation Workspace
         </span>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-6 py-12">
-        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
+      <main className="flex-1 flex items-center justify-center px-4 sm:px-6 py-8 sm:py-12">
+        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
           <div className="lg:col-span-7 space-y-8">
             <div className="space-y-4">
               <p className="text-xs font-medium tracking-wide text-blue-900 uppercase">
@@ -208,7 +208,7 @@ export function WelcomeAuthPage({
 
           <div className="lg:col-span-5">
             {pendingAdminSetup ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-5">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8 space-y-5">
                 <div className="flex items-center gap-2.5">
                   <KeyRound className="w-5 h-5 text-blue-900" />
                   <h2 className="font-display text-xl font-semibold text-slate-900">
@@ -249,7 +249,7 @@ export function WelcomeAuthPage({
                 </button>
               </div>
             ) : (
-              <div className="bg-white border border-slate-200 rounded-xl p-8">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-8">
                 <div className="flex items-center gap-2.5 mb-2">
                   {needsAdminSetup ? (
                     <ShieldCheck className="w-5 h-5 text-blue-900" />

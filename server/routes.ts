@@ -22,6 +22,17 @@ import {
 } from './auth.ts';
 import { INBOX_DIR, LIBRARY_DIR, resolveInside } from './config.ts';
 import {
+  MAX_BACKUP_BYTES,
+  deleteRetainedBackupFile,
+  exportMetadataBackupBuffer,
+  isValidBackupFilename,
+  listRetainedBackups,
+  parseAndValidateBackupBuffer,
+  readRetainedBackupFile,
+  restoreMetadataBackup,
+  saveBackupSnapshotToDisk,
+} from './backup.ts';
+import {
   ALL_MEMBERS_GROUP_ID,
   ALLOWED_AVATARS,
   USER_PUBLIC_SELECT,
@@ -87,6 +98,8 @@ import type {
   AcademicDegree,
   Author,
   AuthorCitationStyle,
+  BackupListResponse,
+  BackupRestoreResult,
   BadgeCategory,
   BadgeIconKey,
   BadgeMetric,
@@ -201,6 +214,32 @@ const USER_PUBLIC_COLUMNS = USER_PUBLIC_SELECT;
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
 }
+
+function normalizeValidatedProxyUrl(raw: unknown): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Enter a valid http:// or https:// library proxy URL');
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new Error(
+      'Library proxy URL must be a valid http:// or https:// address without embedded credentials'
+    );
+  }
+  return parsed.toString();
+}
+
+const backupUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_BACKUP_BYTES },
+});
 
 function extractGoogleBearerToken(req: express.Request): string | null {
   const rawHeader = req.headers['x-google-authorization'];
@@ -853,6 +892,7 @@ export function createApiRouter(): Router {
       folderStructure,
       namingPattern,
       libraryProxyUrl,
+      revertLibraryProxy,
       reorganizeExisting,
     } = req.body as {
       username?: string;
@@ -864,6 +904,7 @@ export function createApiRouter(): Router {
       folderStructure?: FolderStructure;
       namingPattern?: NamingPattern;
       libraryProxyUrl?: string;
+      revertLibraryProxy?: boolean;
       reorganizeExisting?: boolean;
     };
 
@@ -942,28 +983,16 @@ export function createApiRouter(): Router {
         : user.namingPattern;
 
     let nextLibraryProxyUrl = user.libraryProxyUrl || '';
-    if (libraryProxyUrl !== undefined) {
-      const trimmedProxy = typeof libraryProxyUrl === 'string' ? libraryProxyUrl.trim() : '';
-      if (!trimmedProxy) {
-        nextLibraryProxyUrl = '';
-      } else {
-        try {
-          const parsedProxy = new URL(trimmedProxy);
-          if (
-            (parsedProxy.protocol !== 'http:' && parsedProxy.protocol !== 'https:') ||
-            parsedProxy.username ||
-            parsedProxy.password
-          ) {
-            res.status(400).json({
-              error: 'Library proxy URL must be a valid http:// or https:// address without embedded credentials',
-            });
-            return;
-          }
-          nextLibraryProxyUrl = parsedProxy.toString();
-        } catch {
-          res.status(400).json({ error: 'Enter a valid http:// or https:// library proxy URL' });
-          return;
-        }
+    if (revertLibraryProxy) {
+      nextLibraryProxyUrl = '';
+    } else if (libraryProxyUrl !== undefined) {
+      try {
+        nextLibraryProxyUrl = normalizeValidatedProxyUrl(libraryProxyUrl);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid library proxy URL',
+        });
+        return;
       }
     }
 
@@ -3610,6 +3639,7 @@ export function createApiRouter(): Router {
       enableCrossref,
       enableGeminiFallback,
       autoWatchInbox,
+      defaultLibraryProxyUrl,
       reorganizeExisting,
     } = req.body as {
       folderStructure?: 'year_author_title' | 'author_year_title' | 'flat_author_year_title';
@@ -3617,8 +3647,21 @@ export function createApiRouter(): Router {
       enableCrossref?: boolean;
       enableGeminiFallback?: boolean;
       autoWatchInbox?: boolean;
+      defaultLibraryProxyUrl?: string;
       reorganizeExisting?: boolean;
     };
+
+    let validatedDefaultProxy: string | undefined;
+    if (defaultLibraryProxyUrl !== undefined) {
+      try {
+        validatedDefaultProxy = normalizeValidatedProxyUrl(defaultLibraryProxyUrl);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid default library proxy URL',
+        });
+        return;
+      }
+    }
 
     updateSettings({
       folderStructure,
@@ -3626,6 +3669,9 @@ export function createApiRouter(): Router {
       enableCrossref,
       enableGeminiFallback,
       autoWatchInbox,
+      ...(validatedDefaultProxy !== undefined
+        ? { defaultLibraryProxyUrl: validatedDefaultProxy }
+        : {}),
     });
     const updated = getSettings(req.user!.id);
 
@@ -8141,6 +8187,119 @@ export function createApiRouter(): Router {
     };
 
     res.json(payload);
+  });
+
+  // ---------------- ADMIN METADATA BACKUPS & RESTORE ----------------
+  router.get('/admin/backups', requireAuth, requireAdmin, (_req, res) => {
+    const data: BackupListResponse = listRetainedBackups();
+    res.json(data);
+  });
+
+  router.post('/admin/backups', requireAuth, requireAdmin, (_req, res) => {
+    const snapshot = saveBackupSnapshotToDisk('manual');
+    const listing = listRetainedBackups();
+    res.status(201).json({ snapshot, ...listing });
+  });
+
+  router.get('/admin/backups/export', requireAuth, requireAdmin, (_req, res) => {
+    const { filename, buffer } = exportMetadataBackupBuffer('manual');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buffer);
+  });
+
+  router.get('/admin/backups/:filename/download', requireAuth, requireAdmin, (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!isValidBackupFilename(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename' });
+      return;
+    }
+    try {
+      const { buffer } = readRetainedBackupFile(filename);
+      const isGzip = filename.endsWith('.gz');
+      res.setHeader(
+        'Content-Type',
+        isGzip ? 'application/gzip' : 'application/json; charset=utf-8'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buffer);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Backup file not found',
+      });
+    }
+  });
+
+  router.post('/admin/backups/:filename/restore', requireAuth, requireAdmin, (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!isValidBackupFilename(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename' });
+      return;
+    }
+    try {
+      const { buffer } = readRetainedBackupFile(filename);
+      const payload = parseAndValidateBackupBuffer(buffer);
+      const token = extractBearerToken(req);
+      const result: BackupRestoreResult = restoreMetadataBackup(
+        payload,
+        token ? hashToken(token) : undefined
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to restore backup snapshot',
+      });
+    }
+  });
+
+  router.post(
+    '/admin/backups/restore',
+    requireAuth,
+    requireAdmin,
+    backupUpload.single('backup'),
+    (req, res) => {
+      try {
+        let rawBuffer: Buffer | null = null;
+        if (req.file?.buffer) {
+          rawBuffer = req.file.buffer;
+        } else if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+          rawBuffer = Buffer.from(JSON.stringify(req.body), 'utf8');
+        }
+        if (!rawBuffer) {
+          res.status(400).json({ error: 'Upload a valid Folio backup file (.json or .json.gz)' });
+          return;
+        }
+        const payload = parseAndValidateBackupBuffer(rawBuffer);
+        const token = extractBearerToken(req);
+        const result: BackupRestoreResult = restoreMetadataBackup(
+          payload,
+          token ? hashToken(token) : undefined
+        );
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to validate or restore backup',
+        });
+      }
+    }
+  );
+
+  router.delete('/admin/backups/:filename', requireAuth, requireAdmin, (req, res) => {
+    const filename = String(req.params.filename || '');
+    if (!isValidBackupFilename(filename)) {
+      res.status(400).json({ error: 'Invalid backup filename' });
+      return;
+    }
+    try {
+      deleteRetainedBackupFile(filename);
+      res.json({ ok: true, ...listRetainedBackups() });
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Backup file not found',
+      });
+    }
   });
 
   return router;

@@ -368,11 +368,11 @@ export function GoogleScholarView({
   const hasProxyConfigured = Boolean(toSafeHttpUrl(libraryProxyUrl || ''));
 
   return (
-    <div className="max-w-5xl mx-auto px-8 py-8 space-y-6">
+    <div className="max-w-5xl mx-auto px-4 sm:px-8 py-5 sm:py-8 space-y-6">
       {/* Header */}
       <div className="pb-5 border-b border-slate-200 flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-semibold text-slate-900">
+          <h1 className="font-display text-xl sm:text-2xl font-semibold text-slate-900">
             Scholar Paper Search
           </h1>
           <p className="text-sm text-slate-600 mt-1">
@@ -406,9 +406,9 @@ export function GoogleScholarView({
       {/* Search Form */}
       <form
         onSubmit={handleSearchSubmit}
-        className="flex flex-wrap items-center gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3"
+        className="flex flex-wrap items-center gap-2.5 sm:gap-3 bg-slate-50 border border-slate-200 rounded-xl p-3"
       >
-        <div className="relative flex-1 min-w-[260px]">
+        <div className="relative w-full sm:flex-1 sm:min-w-[240px] min-w-0">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             ref={searchInputRef}
@@ -475,10 +475,10 @@ export function GoogleScholarView({
               Explore &amp; import scholarly publications
             </h2>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Open Access PDFs import directly with one click. For subscription journals (e.g. Rhodes
-              University Library access), open the paper in your browser session via{' '}
-              <strong>Library Access</strong> or <strong>Publisher Site</strong>, then drag and drop
-              the downloaded PDF directly onto its result card.
+              Open Access PDFs import directly with one click. For subscription journals (e.g. via
+              institutional EZproxy or university library access), open the paper in your browser
+              session via <strong>Library Access</strong> or <strong>Publisher Site</strong>, then
+              drag and drop the downloaded PDF directly onto its result card.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -750,7 +750,7 @@ export function GoogleScholarView({
       {/* Cite Directly Modal */}
       {citeTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-lg overflow-hidden">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-lg max-h-[92dvh] overflow-y-auto">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
               <h2 className="font-display text-base font-semibold text-slate-900 truncate">
                 Cite Paper
@@ -843,7 +843,7 @@ export function GoogleScholarView({
         <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
           <form
             onSubmit={handleSaveToCollection}
-            className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md overflow-hidden"
+            className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-md max-h-[92dvh] overflow-y-auto"
           >
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <h2 className="font-display text-base font-semibold text-slate-900">

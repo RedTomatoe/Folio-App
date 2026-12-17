@@ -5,6 +5,9 @@ import type {
   AuthStatusResponse,
   Author,
   AuthorCitationStyle,
+  BackupFileInfo,
+  BackupListResponse,
+  BackupRestoreResult,
   BadgeCategory,
   BadgeDefinition,
   BadgeIconKey,
@@ -162,6 +165,7 @@ export const api = {
     namingPattern?: NamingPattern;
     reorganizeExisting?: boolean;
     libraryProxyUrl?: string;
+    revertLibraryProxy?: boolean;
   }) =>
     apiRequest<UserPublic & { movedCount?: number }>('/auth/profile', {
       method: 'PATCH',
@@ -1090,4 +1094,70 @@ export const api = {
       method: 'DELETE',
     }),
   getMySupervision: () => apiRequest<StudentSupervisionOverview>('/supervision/me'),
+
+  getAdminBackups: () => apiRequest<BackupListResponse>('/admin/backups'),
+  createAdminBackupSnapshot: () =>
+    apiRequest<{ snapshot: BackupFileInfo } & BackupListResponse>('/admin/backups', {
+      method: 'POST',
+    }),
+  downloadAdminBackupExport: async (): Promise<{ blob: Blob; filename: string }> => {
+    const headers = new Headers();
+    if (memoryAuthToken) {
+      headers.set('Authorization', `Bearer ${memoryAuthToken}`);
+    }
+    const res = await fetch('/api/admin/backups/export', { headers });
+    if (!res.ok) {
+      let msg = `Download failed (${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: string };
+        if (errBody.error) msg = errBody.error;
+      } catch {
+        // Ignore parse error
+      }
+      throw new Error(msg);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    const filename =
+      match?.[1] || `folio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    return { blob: await res.blob(), filename };
+  },
+  downloadAdminBackupFile: async (filename: string): Promise<Blob> => {
+    const headers = new Headers();
+    if (memoryAuthToken) {
+      headers.set('Authorization', `Bearer ${memoryAuthToken}`);
+    }
+    const res = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}/download`, {
+      headers,
+    });
+    if (!res.ok) {
+      let msg = `Download failed (${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: string };
+        if (errBody.error) msg = errBody.error;
+      } catch {
+        // Ignore parse error
+      }
+      throw new Error(msg);
+    }
+    return await res.blob();
+  },
+  restoreAdminBackupFile: (filename: string) =>
+    apiRequest<BackupRestoreResult>(
+      `/admin/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' }
+    ),
+  uploadAndRestoreAdminBackup: (file: File) => {
+    const formData = new FormData();
+    formData.append('backup', file);
+    return apiRequest<BackupRestoreResult>('/admin/backups/restore', {
+      method: 'POST',
+      body: formData,
+    });
+  },
+  deleteAdminBackupFile: (filename: string) =>
+    apiRequest<{ ok: boolean } & BackupListResponse>(
+      `/admin/backups/${encodeURIComponent(filename)}`,
+      { method: 'DELETE' }
+    ),
 };

@@ -11,7 +11,9 @@ import {
   startInboxWatcher,
   stopInboxWatcher,
 } from './server/ingest.ts';
+import { AUTO_BACKUP_INTERVAL_MS, runAutoBackupIfDue } from './server/backup.ts';
 import { createApiRouter } from './server/routes.ts';
+import { createSecurityHeadersMiddleware } from './server/securityHeaders.ts';
 
 dotenv.config();
 
@@ -27,6 +29,10 @@ async function bootstrap() {
     if (purged > 0) {
       console.log(`Purged ${purged} expired Bin item(s) older than 30 days.`);
     }
+    const initialBackup = runAutoBackupIfDue();
+    if (initialBackup) {
+      console.log(`Created scheduled metadata backup: ${initialBackup.filename}`);
+    }
   } catch (err) {
     console.warn('Startup maintenance warning:', err instanceof Error ? err.message : err);
   }
@@ -40,7 +46,16 @@ async function bootstrap() {
   }, 6 * 60 * 60 * 1000);
   binPurgeTimer.unref();
 
+  const autoBackupTimer = setInterval(() => {
+    runAutoBackupIfDue();
+  }, AUTO_BACKUP_INTERVAL_MS);
+  autoBackupTimer.unref();
+
+  const isProd = process.env.NODE_ENV === 'production';
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use(createSecurityHeadersMiddleware({ isProd }));
   app.use(express.json({ limit: '4mb' }));
 
   app.use('/api', createApiRouter());
@@ -60,7 +75,6 @@ async function bootstrap() {
     }
   );
 
-  const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -95,6 +109,7 @@ async function bootstrap() {
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down Folio server...`);
     clearInterval(binPurgeTimer);
+    clearInterval(autoBackupTimer);
     stopInboxWatcher();
     server.close(() => {
       try {

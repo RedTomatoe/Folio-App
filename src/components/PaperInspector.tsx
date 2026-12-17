@@ -665,8 +665,8 @@ export function PaperInspector({
 
   return (
     <div className="flex flex-col h-full bg-white">
-      <div className="px-5 pt-4 pb-0 border-b border-slate-200 shrink-0">
-        <div className="flex items-start justify-between gap-3">
+      <div className="px-4 sm:px-5 pt-4 pb-0 border-b border-slate-200 shrink-0">
+        <div className="flex flex-wrap items-start justify-between gap-2 sm:gap-3">
           <h2 className="font-display text-base font-semibold text-slate-900 leading-snug">
             {paper.title}
           </h2>
@@ -721,7 +721,7 @@ export function PaperInspector({
           )}
         </div>
 
-        <div className="flex items-center gap-1 mt-3 -mx-5 px-5 overflow-x-auto">
+        <div className="flex items-center gap-1 mt-3 -mx-4 sm:-mx-5 px-4 sm:px-5 overflow-x-auto">
           {tabs.map((t) => (
             <button
               key={t.id}
@@ -739,7 +739,7 @@ export function PaperInspector({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-5">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-5">
         {tab === 'metadata' && (
           <form onSubmit={handleSaveMetadata} className="space-y-4">
             {!canEdit && (
@@ -852,7 +852,7 @@ export function PaperInspector({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Year</label>
                 <input
@@ -864,7 +864,7 @@ export function PaperInspector({
                   className="w-full px-3 py-1.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-md text-slate-900 disabled:bg-slate-50 focus:outline-none focus:border-blue-900"
                 />
               </div>
-              <div className="col-span-2">
+              <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   Journal / Conference
                 </label>
@@ -879,7 +879,7 @@ export function PaperInspector({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Volume</label>
                 <input

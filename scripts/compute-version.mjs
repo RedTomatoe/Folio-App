@@ -58,7 +58,10 @@ const config = readJson(versionJsonPath, {
 });
 
 const baseVersion = String(config.baseVersion || '1.0').trim() || '1.0';
-const channel = String(config.channel || 'alpha').trim();
+const channel =
+  config.channel !== undefined && config.channel !== null
+    ? String(config.channel).trim()
+    : 'alpha';
 const baseCommitCount = Number.isFinite(Number(config.baseCommitCount))
   ? Number(config.baseCommitCount)
   : 0;
@@ -90,7 +93,9 @@ const normalizedSemverBase = /^\d+\.\d+\.\d+$/.test(baseVersion)
 
 const npmVersion = channel
   ? `${normalizedSemverBase}-${channel}.${iteration}`
-  : `${normalizedSemverBase}.${iteration}`;
+  : iteration > 0
+    ? `${normalizedSemverBase}-${iteration}`
+    : normalizedSemverBase;
 
 const commitSha = tryGitShortSha();
 

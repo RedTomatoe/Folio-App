@@ -7,6 +7,7 @@ import {
   Circle,
   Edit3,
   ExternalLink,
+  Menu,
   Plus,
   Power,
   RefreshCw,
@@ -58,6 +59,7 @@ export const RssFeedsView: React.FC<RssFeedsViewProps> = ({ onNotify }) => {
   const [selectedFeedId, setSelectedFeedId] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'unread' | 'bookmarked'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [mobileFeedsOpen, setMobileFeedsOpen] = useState(false);
 
   // Add feed form
   const [newFeedUrl, setNewFeedUrl] = useState('');
@@ -259,9 +261,9 @@ export const RssFeedsView: React.FC<RssFeedsViewProps> = ({ onNotify }) => {
   }
 
   return (
-    <div className="flex-1 min-h-0 flex bg-slate-50 overflow-hidden">
-      {/* Left Sidebar: Feed Subscriptions */}
-      <aside className="w-80 shrink-0 border-r border-slate-200 bg-white flex flex-col min-h-0">
+    <div className="flex-1 min-h-0 flex bg-slate-50 overflow-hidden relative">
+      {/* Desktop Left Sidebar: Feed Subscriptions */}
+      <aside className="hidden lg:flex w-80 shrink-0 border-r border-slate-200 bg-white flex-col min-h-0">
         <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Rss className="w-4 h-4 text-blue-900 shrink-0" />
@@ -484,23 +486,151 @@ export const RssFeedsView: React.FC<RssFeedsViewProps> = ({ onNotify }) => {
         </div>
       </aside>
 
+      {/* Mobile / Tablet Feeds Drawer */}
+      {mobileFeedsOpen && (
+        <div className="lg:hidden fixed inset-0 z-40 flex" role="dialog" aria-modal="true">
+          <div
+            className="fixed inset-0 bg-slate-900/40"
+            onClick={() => setMobileFeedsOpen(false)}
+          />
+          <aside className="relative z-10 w-80 max-w-[88vw] h-full bg-white border-r border-slate-200 flex flex-col min-h-0 shadow-xl">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <Rss className="w-4 h-4 text-blue-900" />
+                <span className="font-display text-sm font-semibold text-slate-900">
+                  Journal RSS Feeds
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileFeedsOpen(false)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 border-b border-slate-200 flex items-center justify-between bg-slate-50 shrink-0">
+              <span className="text-xs text-slate-600">{feeds.length} subscribed</span>
+              <button
+                type="button"
+                disabled={refreshingAll || feeds.length === 0}
+                onClick={() => void handleRefresh()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-md cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />
+                Refresh All
+              </button>
+            </div>
+            <form onSubmit={handleAddFeed} className="p-3 border-b border-slate-200 space-y-2 shrink-0 bg-slate-50/70">
+              <input
+                type="url"
+                required
+                value={newFeedUrl}
+                onChange={(e) => {
+                  setNewFeedUrl(e.target.value);
+                  if (feedFormError) setFeedFormError('');
+                }}
+                placeholder="https://journal.example.org/rss.xml"
+                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-900"
+              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newFeedTitle}
+                  onChange={(e) => setNewFeedTitle(e.target.value)}
+                  placeholder="Custom title (optional)"
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-blue-900"
+                />
+                <button
+                  type="submit"
+                  disabled={addingFeed}
+                  className="h-8 px-3 rounded-md bg-blue-900 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {addingFeed ? 'Adding...' : 'Add'}
+                </button>
+              </div>
+              {feedFormError && (
+                <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1.5">
+                  {feedFormError}
+                </div>
+              )}
+            </form>
+            <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFeedId(null);
+                  setMobileFeedsOpen(false);
+                }}
+                className={`w-full px-2.5 py-2 rounded-md text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                  selectedFeedId === null
+                    ? 'bg-blue-50 text-blue-950 font-semibold border border-blue-200'
+                    : 'text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="truncate">All Journal Feeds</span>
+                <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                  {totalUnread > 0 ? `${totalUnread} unread` : `${feeds.length}`}
+                </span>
+              </button>
+              {feeds.map((feed) => {
+                const active = selectedFeedId === feed.id;
+                return (
+                  <button
+                    key={feed.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedFeedId(feed.id);
+                      setMobileFeedsOpen(false);
+                    }}
+                    className={`w-full px-2.5 py-2 rounded-md text-xs flex items-center justify-between gap-2 text-left cursor-pointer ${
+                      active
+                        ? 'bg-blue-50/70 border border-blue-200 font-semibold text-blue-950'
+                        : 'text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="truncate">{feed.title || feed.feedUrl}</span>
+                    {feed.unreadCount > 0 && (
+                      <span className="font-mono text-[11px] tabular-nums text-blue-900 font-semibold shrink-0">
+                        {feed.unreadCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        </div>
+      )}
+
       {/* Main Reader Pane */}
       <main className="flex-1 min-w-0 min-h-0 flex flex-col">
         {/* Reader Toolbar */}
-        <div className="px-6 py-3.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <h1 className="font-display text-base font-semibold text-slate-900 truncate">
-              {selectedFeed ? selectedFeed.title : 'All Journal Feeds'}
-            </h1>
-            <p className="text-xs text-slate-500">
-              {entries.length} article{entries.length === 1 ? '' : 's'} shown
-              {selectedFeed?.lastFetchedAt
-                ? ` · Last updated ${new Date(selectedFeed.lastFetchedAt).toLocaleString()}`
-                : ''}
-            </p>
+        <div className="px-4 sm:px-6 py-3.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMobileFeedsOpen(true)}
+              className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md shrink-0 cursor-pointer"
+            >
+              <Menu className="w-3.5 h-3.5" />
+              Feeds
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-display text-base font-semibold text-slate-900 truncate">
+                {selectedFeed ? selectedFeed.title : 'All Journal Feeds'}
+              </h1>
+              <p className="text-xs text-slate-500">
+                {entries.length} article{entries.length === 1 ? '' : 's'} shown
+                {selectedFeed?.lastFetchedAt
+                  ? ` · Last updated ${new Date(selectedFeed.lastFetchedAt).toLocaleString()}`
+                  : ''}
+              </p>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
             <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5">
               {(['all', 'unread', 'bookmarked'] as const).map((mode) => (
                 <button
@@ -518,21 +648,21 @@ export const RssFeedsView: React.FC<RssFeedsViewProps> = ({ onNotify }) => {
               ))}
             </div>
 
-            <div className="relative">
+            <div className="relative flex-1 sm:flex-initial">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Filter articles..."
-                className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-56 focus:outline-none focus:border-blue-900"
+                className="pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md w-full sm:w-56 focus:outline-none focus:border-blue-900"
               />
             </div>
           </div>
         </div>
 
         {/* Entries Feed */}
-        <div className="flex-1 min-h-0 overflow-y-auto p-6">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6">
           {loadingEntries ? (
             <div className="py-12 text-center text-xs text-slate-500">Loading articles...</div>
           ) : entries.length === 0 ? (

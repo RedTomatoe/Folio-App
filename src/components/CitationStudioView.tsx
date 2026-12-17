@@ -504,7 +504,7 @@ export function CitationStudioView({
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-8 py-8 space-y-6">
+    <div className="max-w-6xl mx-auto px-4 sm:px-8 py-5 sm:py-8 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200">
         <div>
           <h1 className="font-display text-2xl font-semibold text-slate-900">
@@ -784,7 +784,7 @@ export function CitationStudioView({
                               toggleCollectionItem(item.id);
                             }
                           }}
-                          className={`px-5 py-3.5 transition-colors flex items-start justify-between gap-4 cursor-pointer ${
+                          className={`px-4 sm:px-5 py-3.5 transition-colors flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4 cursor-pointer ${
                             isChecked ? 'bg-blue-50/40 hover:bg-blue-50/70' : 'hover:bg-slate-50'
                           }`}
                         >
@@ -832,7 +832,7 @@ export function CitationStudioView({
                           </div>
 
                           <div
-                            className="flex items-center gap-2 shrink-0 pt-0.5"
+                            className="flex flex-wrap items-center gap-2 shrink-0 pt-0.5 pl-7 sm:pl-0"
                             onClick={(e) => e.stopPropagation()}
                           >
                             {item.paperId && onOpenLinkedPaper && (

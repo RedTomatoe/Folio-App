@@ -141,13 +141,13 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
   }
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50 p-6">
-      <div className="max-w-4xl mx-auto space-y-6">
+    <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50 p-4 sm:p-6">
+      <div className="max-w-4xl mx-auto space-y-5 sm:space-y-6">
         {/* Degree & Timeline Header */}
-        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-900">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-900 shrink-0">
                 <GraduationCap className="w-5 h-5" />
               </div>
               <div>
@@ -172,7 +172,7 @@ export const StudentSupervisionView: React.FC<StudentSupervisionViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-5 text-xs tabular-nums">
+            <div className="flex flex-wrap items-center gap-4 sm:gap-5 text-xs tabular-nums">
               <div className="text-right">
                 <div className="text-[11px] text-slate-500">Read This Year</div>
                 <div className="text-base font-semibold font-mono text-slate-900">
